@@ -21,7 +21,7 @@ pub struct DriveInfo {
 
 pub fn list_drives() -> Vec<DriveInfo> {
     let mut disks = sysinfo::Disks::new_with_refreshed_list();
-    disks.refresh(true);
+    disks.refresh();
     disks
         .iter()
         .map(|d| {

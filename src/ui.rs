@@ -133,11 +133,15 @@ impl ExplorerApp {
 
         ui.separator();
         ui.label(RichText::new("Drives").size(12.0).color(TEXT_MUTED));
+        let mut clicked_drive = None;
         for d in &self.drives {
             if ui.button(&d.mount).clicked() {
-                self.tab = Tab::Explorer;
-                self.navigate(PathBuf::from(&d.mount), true);
+                clicked_drive = Some(PathBuf::from(&d.mount));
             }
+        }
+        if let Some(path) = clicked_drive {
+            self.tab = Tab::Explorer;
+            self.navigate(path, true);
         }
     }
 
@@ -159,7 +163,11 @@ impl ExplorerApp {
                     .show(&mut cols[i], |ui| {
                         ui.label(RichText::new(*title).strong().size(15.0));
                         if let Some(dir) = p {
-                            ui.label(RichText::new(dir.display().to_string()).size(11.0).color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(dir.display().to_string())
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
                             if ui.button("Open").clicked() {
                                 self.tab = Tab::Explorer;
                                 self.navigate(dir.clone(), true);
@@ -231,7 +239,7 @@ impl ExplorerApp {
             if let Some(sel) = self.selected.clone() {
                 if ui.button("Open").clicked() {
                     if sel.is_dir() {
-                        self.navigate(sel, true);
+                        self.navigate(sel.clone(), true);
                     } else {
                         let _ = open::that(&sel);
                     }
@@ -292,7 +300,11 @@ impl ExplorerApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new(&entry.modified).size(11.0).color(TEXT_MUTED));
                         if !entry.is_dir {
-                            ui.label(RichText::new(format_bytes(entry.size)).size(11.0).color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(format_bytes(entry.size))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
                         }
                     });
                 });
@@ -303,7 +315,9 @@ impl ExplorerApp {
     fn draw_search(&mut self, ui: &mut Ui) {
         ui.heading("OmniSearch");
         let scanned = self.scanned_counter.load(Ordering::Relaxed);
-        ui.label(RichText::new(format!("Scanned files this session: {scanned}")).color(ACCENT_TEAL));
+        ui.label(
+            RichText::new(format!("Scanned files this session: {scanned}")).color(ACCENT_TEAL),
+        );
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
@@ -418,34 +432,55 @@ impl ExplorerApp {
         for item in &mut self.clean_items {
             ui.checkbox(
                 &mut item.selected,
-                format!("{} ({}) — {}", item.label, format_bytes(item.bytes), item.path.display()),
+                format!(
+                    "{} ({}) — {}",
+                    item.label,
+                    format_bytes(item.bytes),
+                    item.path.display()
+                ),
             );
         }
 
         ui.separator();
         ui.label(RichText::new(format!("Duplicate groups: {}", self.duplicates.len())).strong());
         for group in &self.duplicates {
-            egui::Frame::NONE.fill(CARD_DARK).inner_margin(8.0).show(ui, |ui| {
-                for p in group {
-                    ui.label(p.display().to_string());
-                }
-            });
+            egui::Frame::NONE
+                .fill(CARD_DARK)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    for p in group {
+                        ui.label(p.display().to_string());
+                    }
+                });
         }
     }
 }
 
 impl eframe::App for ExplorerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::SidePanel::left("sidebar").show(ctx, |ui| self.draw_sidebar(ui));
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.label(RichText::new(&self.status_msg).size(12.0).color(Color32::LIGHT_GRAY));
-        });
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            Tab::Dashboard => self.draw_dashboard(ui),
-            Tab::Explorer => self.draw_explorer(ui),
-            Tab::Search => self.draw_search(ui),
-            Tab::Analytics => self.draw_analytics(ui),
-            Tab::Cleaner => self.draw_cleaner(ui),
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui.horizontal(|ui| {
+            // Left sidebar
+            ui.vertical(|ui| {
+                self.draw_sidebar(ui);
+            });
+            ui.separator();
+
+            // Right main area
+            ui.vertical(|ui| {
+                egui::CentralPanel::default().show(ui, |ui| match self.tab {
+                    Tab::Dashboard => self.draw_dashboard(ui),
+                    Tab::Explorer => self.draw_explorer(ui),
+                    Tab::Search => self.draw_search(ui),
+                    Tab::Analytics => self.draw_analytics(ui),
+                    Tab::Cleaner => self.draw_cleaner(ui),
+                });
+                ui.separator();
+                ui.label(
+                    RichText::new(&self.status_msg)
+                        .size(12.0)
+                        .color(Color32::LIGHT_GRAY),
+                );
+            });
         });
     }
 }
