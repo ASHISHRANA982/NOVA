@@ -19,6 +19,7 @@ pub struct FileItem {
     pub modified: Option<SystemTime>,
     pub ext: String,
     pub hidden: bool,
+    pub depth: u8,
 }
 
 #[cfg(windows)]
@@ -60,6 +61,7 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<FileItem>> {
             size,
             ext,
             hidden,
+            depth: 0,
         });
     }
     Ok(out)
@@ -77,7 +79,17 @@ pub struct WalkItem {
 /// Walks a directory tree in parallel. `sink` is called once per directory with
 /// that directory's entries. Symlinks / junctions are not followed.
 pub fn par_walk(root: &Path, cancel: &AtomicBool, sink: &(dyn Fn(&Path, Vec<WalkItem>) + Sync)) {
-    if cancel.load(Relaxed) {
+    par_walk_skip(root, cancel, &|_| false, sink)
+}
+
+/// Same as `par_walk`, but `skip(dir)` returning true prunes that directory.
+pub fn par_walk_skip(
+    root: &Path,
+    cancel: &AtomicBool,
+    skip: &(dyn Fn(&Path) -> bool + Sync),
+    sink: &(dyn Fn(&Path, Vec<WalkItem>) + Sync),
+) {
+    if cancel.load(Relaxed) || skip(root) {
         return;
     }
     let Ok(rd) = fs::read_dir(root) else { return };
@@ -101,7 +113,7 @@ pub fn par_walk(root: &Path, cancel: &AtomicBool, sink: &(dyn Fn(&Path, Vec<Walk
         });
     }
     sink(root, chunk);
-    subdirs.par_iter().for_each(|d| par_walk(d, cancel, sink));
+    subdirs.par_iter().for_each(|d| par_walk_skip(d, cancel, skip, sink));
 }
 
 /// (total bytes, file count) of a directory tree.
@@ -178,8 +190,21 @@ fn push_place(v: &mut Vec<Place>, icon: &'static str, name: &'static str, p: Opt
     }
 }
 
-pub fn quick_places() -> Vec<Place> {
+pub fn quick_places(default_drive: &Option<PathBuf>) -> Vec<Place> {
     let mut v = Vec::new();
+    if let Some(d) = default_drive {
+        push_place(&mut v, "💾", "Drive", Some(d.clone()));
+        push_place(&mut v, "⬇", "Downloads", Some(d.join("Downloads")));
+        push_place(&mut v, "📄", "Documents", Some(d.join("Documents")));
+        push_place(&mut v, "🖼", "Pictures", Some(d.join("Pictures")));
+        push_place(&mut v, "🎬", "Videos", Some(d.join("Videos")));
+        push_place(&mut v, "🎵", "Music", Some(d.join("Music")));
+        push_place(&mut v, "🖥", "Desktop", Some(d.join("Desktop")));
+        if v.len() > 1 {
+            return v;
+        }
+        v.clear();
+    }
     push_place(&mut v, "🏠", "Home", dirs::home_dir());
     push_place(&mut v, "🖥", "Desktop", dirs::desktop_dir());
     push_place(&mut v, "📄", "Documents", dirs::document_dir());
@@ -187,6 +212,22 @@ pub fn quick_places() -> Vec<Place> {
     push_place(&mut v, "🖼", "Pictures", dirs::picture_dir());
     push_place(&mut v, "🎵", "Music", dirs::audio_dir());
     push_place(&mut v, "🎬", "Videos", dirs::video_dir());
+    v
+}
+
+/// Sub-folders of a drive/folder (used for the start page of the default drive).
+pub fn top_folders(dir: &Path, max: usize) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .filter(|e| !is_hidden(&e.file_name().to_string_lossy(), e.metadata().ok().as_ref()))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v.truncate(max);
     v
 }
 
@@ -211,18 +252,166 @@ pub fn reveal(p: &Path) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Term {
+    Cmd,
+    PowerShell,
+    WindowsTerminal,
+}
+
 #[cfg(windows)]
-pub fn open_terminal(dir: &Path) {
+pub fn open_terminal(dir: &Path, t: Term) {
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "powershell", "-NoExit"])
-        .current_dir(dir)
-        .creation_flags(0x0800_0000)
-        .spawn();
+    let dir = if dir.is_dir() { dir.to_path_buf() } else { dir.parent().map(|p| p.to_path_buf()).unwrap_or_default() };
+    let mut c = std::process::Command::new("cmd");
+    match t {
+        Term::Cmd => c.args(["/C", "start", "cmd", "/K"]),
+        Term::PowerShell => c.args(["/C", "start", "powershell", "-NoExit"]),
+        Term::WindowsTerminal => c.args(["/C", "start", "wt.exe", "-d", &dir.display().to_string()]),
+    };
+    let _ = c.current_dir(&dir).creation_flags(0x0800_0000).spawn();
 }
 
 #[cfg(not(windows))]
-pub fn open_terminal(_dir: &Path) {}
+pub fn open_terminal(_dir: &Path, _t: Term) {}
+
+/// Known apps that exist on this PC (for the "Open with" menu).
+pub fn open_with_apps() -> Vec<(String, PathBuf)> {
+    let env = |n: &str| std::env::var(n).unwrap_or_default();
+    let (pf, pf86, local) = (env("ProgramFiles"), env("ProgramFiles(x86)"), env("LOCALAPPDATA"));
+    let cands: Vec<(&str, Vec<String>)> = vec![
+        ("Google Chrome", vec![format!("{pf}\\Google\\Chrome\\Application\\chrome.exe"), format!("{pf86}\\Google\\Chrome\\Application\\chrome.exe"), format!("{local}\\Google\\Chrome\\Application\\chrome.exe")]),
+        ("Microsoft Edge", vec![format!("{pf86}\\Microsoft\\Edge\\Application\\msedge.exe"), format!("{pf}\\Microsoft\\Edge\\Application\\msedge.exe")]),
+        ("Firefox", vec![format!("{pf}\\Mozilla Firefox\\firefox.exe")]),
+        ("VLC media player", vec![format!("{pf}\\VideoLAN\\VLC\\vlc.exe"), format!("{pf86}\\VideoLAN\\VLC\\vlc.exe")]),
+        ("VS Code", vec![format!("{local}\\Programs\\Microsoft VS Code\\Code.exe"), format!("{pf}\\Microsoft VS Code\\Code.exe")]),
+        ("Notepad++", vec![format!("{pf}\\Notepad++\\notepad++.exe"), format!("{pf86}\\Notepad++\\notepad++.exe")]),
+        ("Adobe Acrobat", vec![format!("{pf}\\Adobe\\Acrobat DC\\Acrobat\\Acrobat.exe"), format!("{pf86}\\Adobe\\Acrobat Reader DC\\Reader\\AcroRd32.exe")]),
+    ];
+    let mut v = Vec::new();
+    for (name, paths) in cands {
+        if let Some(p) = paths.into_iter().map(PathBuf::from).find(|p| p.exists()) {
+            v.push((name.to_string(), p));
+        }
+    }
+    let win = env("SystemRoot");
+    if !win.is_empty() {
+        v.push(("Notepad".into(), PathBuf::from(format!("{win}\\System32\\notepad.exe"))));
+        v.push(("Paint".into(), PathBuf::from(format!("{win}\\System32\\mspaint.exe"))));
+    }
+    v
+}
+
+pub fn open_with(file: &Path, app: &Path) {
+    let _ = std::process::Command::new(app).arg(file).spawn();
+}
+
+/// Windows "How do you want to open this file?" chooser.
+#[cfg(windows)]
+pub fn open_with_chooser(file: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("rundll32.exe")
+        .raw_arg(format!("shell32.dll,OpenAs_RunDLL \"{}\"", file.display()))
+        .spawn();
+}
+#[cfg(not(windows))]
+pub fn open_with_chooser(file: &Path) {
+    open_path(file);
+}
+
+pub fn new_window(path: &Path) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg(path).spawn();
+    }
+}
+
+/// Phones / cameras connected over USB (MTP). They have no drive letter.
+#[cfg(windows)]
+pub fn portable_devices() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Get-PnpDevice -Class WPD -PresentOnly -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FriendlyName"])
+        .creation_flags(0x0800_0000)
+        .output();
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+#[cfg(not(windows))]
+pub fn portable_devices() -> Vec<String> {
+    Vec::new()
+}
+
+/// Opens Windows' own "This PC" where phones can be browsed.
+pub fn open_this_pc_in_windows() {
+    let _ = std::process::Command::new("explorer").arg("shell:MyComputerFolder").spawn();
+}
+
+#[cfg(windows)]
+pub fn set_hidden_system(p: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("attrib")
+        .args(["+h", "+s"])
+        .arg(p)
+        .creation_flags(0x0800_0000)
+        .status();
+}
+#[cfg(not(windows))]
+pub fn set_hidden_system(_p: &Path) {}
+
+#[cfg(windows)]
+pub fn clear_hidden_system(p: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("attrib")
+        .args(["-h", "-s"])
+        .arg(p)
+        .creation_flags(0x0800_0000)
+        .status();
+}
+#[cfg(not(windows))]
+pub fn clear_hidden_system(_p: &Path) {}
+
+#[cfg(windows)]
+pub fn create_desktop_shortcut() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let script = format!(
+        "$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut(\"$d\\Ashish Explorer.lnk\"); $s.TargetPath='{0}'; $s.IconLocation='{0},0'; $s.Save()",
+        exe.display()
+    );
+    let st = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .creation_flags(0x0800_0000)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if st.success() { Ok(()) } else { Err("Could not create the shortcut".into()) }
+}
+#[cfg(not(windows))]
+pub fn create_desktop_shortcut() -> Result<(), String> {
+    Err("Only available on Windows".into())
+}
+
+/// Restore items from the Recycle Bin by their original paths (undo of delete).
+pub fn restore_from_trash(paths: &[PathBuf]) -> Result<(), String> {
+    let items = trash::os_limited::list().map_err(|e| e.to_string())?;
+    let mut pick = Vec::new();
+    for p in paths {
+        let mut m: Vec<_> = items.iter().filter(|i| i.original_path() == *p).collect();
+        m.sort_by_key(|i| i.time_deleted);
+        if let Some(last) = m.last() {
+            pick.push((*last).clone());
+        }
+    }
+    if pick.is_empty() {
+        return Err("Items were not found in the Recycle Bin.".into());
+    }
+    trash::os_limited::restore_all(pick).map_err(|e| e.to_string())
+}
 
 // ---------------------------------------------------------------- create / rename / delete
 
@@ -292,6 +481,43 @@ pub struct Job {
     pub finished: Arc<AtomicBool>,
     pub cancel: Arc<AtomicBool>,
     pub error: Arc<Mutex<Option<String>>>,
+    pub moves: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
+    pub cut: bool,
+}
+
+#[derive(Clone)]
+pub struct JobHandles {
+    pub done: Arc<AtomicU64>,
+    pub total: Arc<AtomicU64>,
+    pub finished: Arc<AtomicBool>,
+    pub cancel: Arc<AtomicBool>,
+    pub error: Arc<Mutex<Option<String>>>,
+    pub moves: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
+}
+
+impl Job {
+    pub fn new(label: String) -> Job {
+        Job {
+            label,
+            done: Arc::new(AtomicU64::new(0)),
+            total: Arc::new(AtomicU64::new(1)),
+            finished: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            error: Arc::new(Mutex::new(None)),
+            moves: Arc::new(Mutex::new(Vec::new())),
+            cut: false,
+        }
+    }
+    pub fn handles(&self) -> JobHandles {
+        JobHandles {
+            done: self.done.clone(),
+            total: self.total.clone(),
+            finished: self.finished.clone(),
+            cancel: self.cancel.clone(),
+            error: self.error.clone(),
+            moves: self.moves.clone(),
+        }
+    }
 }
 
 pub fn unique_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
@@ -356,32 +582,19 @@ fn copy_recursive(src: &Path, dst: &Path, done: &AtomicU64, cancel: &AtomicBool)
 }
 
 pub fn spawn_paste(sources: Vec<PathBuf>, dest: PathBuf, cut: bool) -> Job {
-    let job = Job {
-        label: format!("{} {} item(s)", if cut { "Moving" } else { "Copying" }, sources.len()),
-        done: Arc::new(AtomicU64::new(0)),
-        total: Arc::new(AtomicU64::new(1)),
-        finished: Arc::new(AtomicBool::new(false)),
-        cancel: Arc::new(AtomicBool::new(false)),
-        error: Arc::new(Mutex::new(None)),
-    };
-    let (done, total, finished, cancel, error) = (
-        job.done.clone(),
-        job.total.clone(),
-        job.finished.clone(),
-        job.cancel.clone(),
-        job.error.clone(),
-    );
+    let mut job = Job::new(format!("{} {} item(s)", if cut { "Moving" } else { "Copying" }, sources.len()));
+    job.cut = cut;
+    let h = job.handles();
     std::thread::spawn(move || {
-        // total bytes
         let mut t = 0u64;
         for s in &sources {
             if s.is_dir() {
-                t += dir_size_count(s, &cancel).0;
+                t += dir_size_count(s, &h.cancel).0;
             } else {
                 t += fs::metadata(s).map(|m| m.len()).unwrap_or(0);
             }
         }
-        total.store(t.max(1), Relaxed);
+        h.total.store(t.max(1), Relaxed);
 
         let mut errs: Vec<String> = Vec::new();
         for src in &sources {
@@ -401,24 +614,38 @@ pub fn spawn_paste(sources: Vec<PathBuf>, dest: PathBuf, cut: bool) -> Job {
                 errs.push(format!("Cannot copy '{}' into itself.", src.display()));
                 continue;
             }
-            if cut {
+            let ok = if cut {
                 if fs::rename(src, &target).is_ok() {
-                    continue;
-                }
-                match copy_recursive(src, &target, &done, &cancel) {
-                    Ok(()) => {
-                        let _ = if is_dir { fs::remove_dir_all(src) } else { fs::remove_file(src) };
+                    true
+                } else {
+                    match copy_recursive(src, &target, &h.done, &h.cancel) {
+                        Ok(()) => {
+                            let _ = if is_dir { fs::remove_dir_all(src) } else { fs::remove_file(src) };
+                            true
+                        }
+                        Err(e) => {
+                            errs.push(format!("{}: {}", src.display(), e));
+                            false
+                        }
                     }
-                    Err(e) => errs.push(format!("{}: {}", src.display(), e)),
                 }
-            } else if let Err(e) = copy_recursive(src, &target, &done, &cancel) {
-                errs.push(format!("{}: {}", src.display(), e));
+            } else {
+                match copy_recursive(src, &target, &h.done, &h.cancel) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        errs.push(format!("{}: {}", src.display(), e));
+                        false
+                    }
+                }
+            };
+            if ok {
+                h.moves.lock().unwrap().push((src.clone(), target));
             }
         }
         if !errs.is_empty() {
-            *error.lock().unwrap() = Some(errs.join("\n"));
+            *h.error.lock().unwrap() = Some(errs.join("\n"));
         }
-        finished.store(true, Relaxed);
+        h.finished.store(true, Relaxed);
     });
     job
 }

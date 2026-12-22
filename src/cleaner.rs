@@ -512,7 +512,7 @@ impl Cleaner {
                         self.start_clean(ctx);
                     }
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Tip: run Nova Files as Administrator to clean Windows system folders.").size(11.5).color(p.dim));
+                    ui.label(RichText::new("Tip: run Ashish Explorer as Administrator to clean Windows system folders.").size(11.5).color(p.dim));
                 });
                 ui.add_space(8.0);
                 theme::card_frame(dark).show(ui, |ui| {

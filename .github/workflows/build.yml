@@ -1,9 +1,8 @@
-name: Build Windows EXE
+name: Build and Release
 
 on:
   push:
     branches: [main, master]
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -19,17 +18,28 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Every push gets a new version number: 0.1.<run number>
+      - name: Set version
+        shell: pwsh
+        run: |
+          $v = "0.1.$env:GITHUB_RUN_NUMBER"
+          (Get-Content Cargo.toml) -replace '^version = ".*"', "version = `"$v`"" | Set-Content Cargo.toml
+          echo "APP_VERSION=$v" >> $env:GITHUB_ENV
+
       - name: Build release
         run: cargo build --release
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: NovaFiles-windows-x64
-          path: target/release/nova-files.exe
+      # Copy under the old name so already-installed "Nova Files" builds can still update.
+      - name: Copy exe under old name
+        shell: pwsh
+        run: Copy-Item target/release/ashish-explorer.exe target/release/nova-files.exe
 
-      - name: Publish GitHub Release (only on tags like v1.0.0)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish release (the app checks this for updates)
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/nova-files.exe
+          tag_name: v${{ env.APP_VERSION }}
+          name: Ashish Explorer v${{ env.APP_VERSION }}
+          make_latest: true
+          files: |
+            target/release/ashish-explorer.exe
+            target/release/nova-files.exe

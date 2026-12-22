@@ -97,8 +97,13 @@ pub fn apply(ctx: &Context, dark: bool) {
     ctx.set_visuals(v);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(14.0, 7.0);
+    style.spacing.interact_size = egui::vec2(40.0, 34.0);
+    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
+    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(24.0));
+    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
     style.spacing.scroll.bar_width = 8.0;
     ctx.set_style(style);
 }

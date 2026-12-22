@@ -209,3 +209,26 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
         }
     }
 }
+
+/// Library kinds: 0 image, 1 video, 2 document, 3 audio, 255 none.
+pub fn kind_of_ext(ext: &str) -> u8 {
+    if ext.is_empty() || ext.len() > 8 {
+        return 255;
+    }
+    let mut b = [0u8; 8];
+    for (i, c) in ext.bytes().enumerate() {
+        b[i] = c.to_ascii_lowercase();
+    }
+    match std::str::from_utf8(&b[..ext.len()]).unwrap_or("") {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "heic" | "tiff" | "raw" => 0,
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "3gp" | "m4v" => 1,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "rtf" | "csv" | "odt"
+        | "ods" | "odp" | "md" => 2,
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac" | "wma" => 3,
+        _ => 255,
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}

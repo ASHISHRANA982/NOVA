@@ -7,9 +7,9 @@ use crate::fsops::DriveInfo;
 use crate::theme::*;
 use crate::util;
 
-pub fn nav_button(ui: &mut Ui, icon: &str, label: &str, active: bool) -> Response {
+pub fn nav_button(ui: &mut Ui, icon: &str, label: &str, active: bool, collapsed: bool) -> Response {
     let p = pal(ui.visuals().dark_mode);
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
     let bg = if active {
         ACCENT
     } else if resp.hovered() {
@@ -27,14 +27,16 @@ pub fn nav_button(ui: &mut Ui, icon: &str, label: &str, active: bool) -> Respons
         FontId::proportional(17.0),
         fg,
     );
-    pt.text(
-        rect.left_center() + vec2(46.0, 0.0),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(14.5),
-        fg,
-    );
-    resp.on_hover_cursor(CursorIcon::PointingHand)
+    if !collapsed {
+        pt.text(
+            rect.left_center() + vec2(46.0, 0.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(15.0),
+            fg,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label)
 }
 
 pub fn place_item(ui: &mut Ui, icon: &str, label: &str, active: bool) -> Response {

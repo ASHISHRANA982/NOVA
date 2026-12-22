@@ -76,6 +76,9 @@ pub struct Search {
     selected: Option<usize>,
     started: bool,
     last_indexed_in: Duration,
+    pub library: bool,
+    pub skip: Vec<PathBuf>,
+    lib_sel: Option<u8>,
 }
 
 fn contains_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -100,7 +103,7 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 impl Search {
-    pub fn new() -> Self {
+    pub fn new(library: bool) -> Self {
         Search {
             query: String::new(),
             ext: String::new(),
@@ -109,7 +112,7 @@ impl Search {
             after: String::new(),
             before: String::new(),
             cat: None,
-            sort: SortMode::Best,
+            sort: if library { SortMode::Modified } else { SortMode::Best },
             include_dirs: true,
             scope: PathBuf::new(),
             index: None,
@@ -124,6 +127,9 @@ impl Search {
             selected: None,
             started: false,
             last_indexed_in: Duration::ZERO,
+            library,
+            skip: Vec::new(),
+            lib_sel: Some(0),
         }
     }
 
@@ -151,16 +157,22 @@ impl Search {
         self.job.is_some()
     }
 
-    fn start_index(&mut self, root: PathBuf, ctx: &egui::Context) {
+    fn start_scope(&mut self, scope: PathBuf, drives: &[DriveInfo], ctx: &egui::Context) {
+        let roots = if scope == Path::new("ALL") { drives.iter().map(|d| d.mount.clone()).collect() } else { vec![scope.clone()] };
+        self.start_index(scope, roots, ctx);
+    }
+
+    fn start_index(&mut self, root: PathBuf, roots: Vec<PathBuf>, ctx: &egui::Context) {
         if let Some(j) = &self.job {
             j.cancel.store(true, Relaxed);
         }
         let (tx, rx) = channel();
         let count = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
-        let (c2, cn2, r2, ctx2) = (count.clone(), cancel.clone(), root.clone(), ctx.clone());
+        let (c2, cn2, ctx2) = (count.clone(), cancel.clone(), ctx.clone());
+        let (skip, library) = (self.skip.clone(), self.library);
         std::thread::spawn(move || {
-            let idx = build_index(&r2, &c2, &cn2, &ctx2);
+            let idx = build_index(&roots, &c2, &cn2, &ctx2, &skip, library);
             if !cn2.load(Relaxed) {
                 let _ = tx.send(idx);
             }
@@ -196,7 +208,9 @@ impl Search {
         };
         let after = parse_date(&self.after, false);
         let before = parse_date(&self.before, true);
-        let active = !tokens.is_empty()
+        let library = self.library;
+        let active = library
+            || !tokens.is_empty()
             || !ext.is_empty()
             || min_b.is_some()
             || max_b.is_some()
@@ -209,7 +223,7 @@ impl Search {
             return;
         }
         let file_only = !ext.is_empty() || min_b.is_some() || max_b.is_some();
-        let include_dirs = self.include_dirs && !file_only;
+        let include_dirs = self.include_dirs && !file_only && !library;
         let whole = q.clone();
 
         // (entry index, score, category)
@@ -268,19 +282,31 @@ impl Search {
                         }
                     }
                 }
-                let cat = if e.is_dir { Category::Other } else { util::category_of_ext(ext_s) };
-                Some((i as u32, score, cat.idx() as u8))
+                let cat: u8 = if library {
+                    let k = util::kind_of_ext(ext_s);
+                    if k == 255 {
+                        return None;
+                    }
+                    k
+                } else if e.is_dir {
+                    Category::Other.idx() as u8
+                } else {
+                    util::category_of_ext(ext_s).idx() as u8
+                };
+                Some((i as u32, score, cat))
             })
             .collect();
 
         let mut counts = [0usize; 6];
         counts[0] = matches.len();
+        let _ = &whole;
         for m in &matches {
             counts[1 + m.2 as usize] += 1;
         }
-        let mut sel: Vec<(u32, u32, u8)> = match self.cat {
+        let want: Option<u8> = if library { self.lib_sel } else { self.cat.map(|c| c.idx() as u8) };
+        let mut sel: Vec<(u32, u32, u8)> = match want {
             None => matches,
-            Some(c) => matches.into_iter().filter(|m| m.2 as usize == c.idx()).collect(),
+            Some(c) => matches.into_iter().filter(|m| m.2 == c).collect(),
         };
         let entries = &index.entries;
         match self.sort {
@@ -314,29 +340,37 @@ impl Search {
         // auto-start first index
         if !self.started {
             self.started = true;
-            let root = drives
-                .iter()
-                .find(|d| d.short().starts_with('C'))
-                .or(drives.first())
-                .map(|d| d.mount.clone())
-                .or_else(dirs::home_dir)
-                .unwrap_or_else(|| PathBuf::from("/"));
-            self.start_index(root, ctx);
+            let root = if self.library {
+                PathBuf::from("ALL")
+            } else {
+                drives
+                    .iter()
+                    .find(|d| d.short().starts_with('C'))
+                    .or(drives.first())
+                    .map(|d| d.mount.clone())
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_else(|| PathBuf::from("/"))
+            };
+            self.start_scope(root, drives, ctx);
         }
 
         // ---- header
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Smart Search").size(24.0).strong());
+            ui.label(RichText::new(if self.library { "Library - all drives" } else { "Smart Search" }).size(24.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("⟳ Reindex").clicked() {
                     let r = self.scope.clone();
-                    self.start_index(r, ctx);
+                    self.start_scope(r, drives, ctx);
                 }
                 let mut chosen: Option<PathBuf> = None;
+                if !self.library {
                 ComboBox::from_id_salt("scope")
                     .width(240.0)
-                    .selected_text(format!("📍 {}", util::truncate_middle(&self.scope.display().to_string(), 30)))
+                    .selected_text(format!("📍 {}", if self.scope == Path::new("ALL") { "All drives".to_string() } else { util::truncate_middle(&self.scope.display().to_string(), 30) }))
                     .show_ui(ui, |ui| {
+                        if ui.selectable_label(self.scope == Path::new("ALL"), "All drives").clicked() {
+                            chosen = Some(PathBuf::from("ALL"));
+                        }
                         for d in drives {
                             if ui.selectable_label(self.scope == d.mount, d.display()).clicked() {
                                 chosen = Some(d.mount.clone());
@@ -355,9 +389,10 @@ impl Search {
                         }
                     });
                 ui.label(RichText::new("Search in").color(p.dim));
+                }
                 if let Some(c) = chosen {
                     if c != self.scope || self.index.is_none() {
-                        self.start_index(c, ctx);
+                        self.start_scope(c, drives, ctx);
                     }
                 }
             });
@@ -435,13 +470,23 @@ impl Search {
         // ---- category chips + sort
         let mut cat_changed = false;
         ui.horizontal(|ui| {
-            let names = ["All", "Apps", "Media", "Docs", "Archives"];
-            let cats = [None, Some(Category::Apps), Some(Category::Media), Some(Category::Docs), Some(Category::Archives)];
-            for (i, n) in names.iter().enumerate() {
-                let c = self.counts[i];
-                if widgets::chip(ui, &format!("{n}  {c}"), self.cat == cats[i]).clicked() {
-                    self.cat = cats[i];
-                    cat_changed = true;
+            if self.library {
+                for (i, n) in ["🖼 Images", "🎬 Videos", "📄 Documents", "🎵 Audio"].iter().enumerate() {
+                    let c = self.counts[i + 1];
+                    if widgets::chip(ui, &format!("{n}  {c}"), self.lib_sel == Some(i as u8)).clicked() {
+                        self.lib_sel = Some(i as u8);
+                        cat_changed = true;
+                    }
+                }
+            } else {
+                let names = ["All", "Apps", "Media", "Docs", "Archives"];
+                let cats = [None, Some(Category::Apps), Some(Category::Media), Some(Category::Docs), Some(Category::Archives)];
+                for (i, n) in names.iter().enumerate() {
+                    let c = self.counts[i];
+                    if widgets::chip(ui, &format!("{n}  {c}"), self.cat == cats[i]).clicked() {
+                        self.cat = cats[i];
+                        cat_changed = true;
+                    }
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -611,7 +656,7 @@ impl Search {
                         acts.push(Act::Reveal(full.clone()));
                         ui.close_menu();
                     }
-                    if ui.button("📁  Open folder in Nova Files").clicked() {
+                    if ui.button("📁  Open folder in Ashish Explorer").clicked() {
                         let dir = if e.is_dir { full.clone() } else { PathBuf::from(&*index.dirs[e.dir as usize]) };
                         acts.push(Act::Navigate(dir));
                         ui.close_menu();
@@ -643,32 +688,51 @@ impl Search {
     }
 }
 
-fn build_index(root: &Path, count: &AtomicUsize, cancel: &AtomicBool, ctx: &egui::Context) -> Index {
+fn build_index(
+    roots: &[PathBuf],
+    count: &AtomicUsize,
+    cancel: &AtomicBool,
+    ctx: &egui::Context,
+    skip_dirs: &[PathBuf],
+    library: bool,
+) -> Index {
     let dirs: Mutex<Vec<Box<str>>> = Mutex::new(Vec::new());
     let chunks: Mutex<Vec<Vec<Entry>>> = Mutex::new(Vec::new());
-    fsops::par_walk(root, cancel, &|dir, chunk| {
-        let id = {
-            let mut d = dirs.lock().unwrap();
-            d.push(dir.to_string_lossy().into_owned().into_boxed_str());
-            (d.len() - 1) as u32
-        };
-        let n = chunk.len();
-        let v: Vec<Entry> = chunk
-            .into_iter()
-            .map(|w| Entry {
-                name: w.name.into_boxed_str(),
-                dir: id,
-                size: w.size,
-                modified: w.modified,
-                is_dir: w.is_dir,
-            })
-            .collect();
-        chunks.lock().unwrap().push(v);
-        let before = count.fetch_add(n, Relaxed);
-        if before / 50_000 != (before + n) / 50_000 {
-            ctx.request_repaint();
+    let skip = |d: &Path| -> bool {
+        if skip_dirs.iter().any(|v| d == v.as_path()) {
+            return true;
         }
-    });
+        if library {
+            if let Some(n) = d.file_name() {
+                let n = n.to_string_lossy().to_lowercase();
+                return matches!(
+                    n.as_str(),
+                    "windows" | "program files" | "program files (x86)" | "programdata" | "$recycle.bin"
+                        | "system volume information" | "appdata" | "node_modules" | ".git" | "target"
+                );
+            }
+        }
+        false
+    };
+    for root in roots {
+        fsops::par_walk_skip(root, cancel, &skip, &|dir, chunk| {
+            let id = {
+                let mut d = dirs.lock().unwrap();
+                d.push(dir.to_string_lossy().into_owned().into_boxed_str());
+                (d.len() - 1) as u32
+            };
+            let n = chunk.len();
+            let v: Vec<Entry> = chunk
+                .into_iter()
+                .map(|w| Entry { name: w.name.into_boxed_str(), dir: id, size: w.size, modified: w.modified, is_dir: w.is_dir })
+                .collect();
+            chunks.lock().unwrap().push(v);
+            let before = count.fetch_add(n, Relaxed);
+            if before / 50_000 != (before + n) / 50_000 {
+                ctx.request_repaint();
+            }
+        });
+    }
     let chunks = chunks.into_inner().unwrap();
     let total: usize = chunks.iter().map(|c| c.len()).sum();
     let mut entries = Vec::with_capacity(total);

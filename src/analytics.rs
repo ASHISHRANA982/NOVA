@@ -403,7 +403,7 @@ impl Analytics {
                             scan_into = Some(b.path.clone());
                             ui.close_menu();
                         }
-                        if ui.button("📁  Open in Nova Files").clicked() {
+                        if ui.button("📁  Open in Ashish Explorer").clicked() {
                             acts.push(Act::Navigate(b.path.clone()));
                             ui.close_menu();
                         }
