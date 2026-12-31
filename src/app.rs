@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,12 +11,15 @@ use egui::{
 
 use crate::analytics::Analytics;
 use crate::cleaner::Cleaner;
+use crate::clipboard::{self, SysClip};
+use crate::index::IndexHub;
+use crate::mtp;
 use crate::config::{self, Config};
 use crate::explorer::{Explorer, UiCtx};
 use crate::fsops::{self, DriveInfo, Job, Props, Term};
 use crate::protect::{self, Assessed, Level};
 use crate::search::Search;
-use crate::theme::{self, pal, ACCENT};
+use crate::theme::{self, pal, accent};
 use crate::updater::{self, Updater};
 use crate::util;
 use crate::widgets;
@@ -50,7 +54,7 @@ pub enum Act {
     Protect(PathBuf, bool),
     NewVault,
     Undo,
-    OpenDevices,
+    OpenDevice(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +77,9 @@ pub enum Dialog {
     Properties(Props),
     Message(String),
     Permission { action: String, items: Vec<Assessed>, ack: bool, act: Option<Act> },
+    Extract { zip: PathBuf, dest: String },
+    VaultUnlock { pw: String, msg: String, act: Option<Act> },
+    OpenChoice { path: PathBuf, apps: Vec<(String, PathBuf)>, remember: bool },
 }
 
 enum UndoOp {
@@ -101,6 +108,13 @@ pub struct AshishApp {
     pub(crate) drives: Vec<DriveInfo>,
     drives_at: Instant,
     applied: (bool, f32),
+    applied_look: (u8, u8, u8, bool),
+    pub(crate) hub: IndexHub,
+    pub(crate) vault_hide: bool,
+    pub(crate) vault_pick: usize,
+    prev_v: bool,
+    tree: HashSet<PathBuf>,
+    tree_cache: HashMap<PathBuf, Vec<PathBuf>>,
     pub(crate) upd: Updater,
     apps: Vec<(String, PathBuf)>,
     devices: Arc<Mutex<Vec<String>>>,
@@ -122,7 +136,11 @@ impl AshishApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let cfg = config::load();
+        theme::set_look(cfg.accent, cfg.bg_style, cfg.round, cfg.compact);
         theme::apply(&cc.egui_ctx, cfg.dark);
+        for v in &cfg.vaults {
+            let _ = fsops::vault_lock(v);
+        }
         cc.egui_ctx.set_zoom_factor(cfg.zoom.clamp(0.7, 2.0));
         let arg = std::env::args().nth(1).map(PathBuf::from).filter(|p| p.is_dir());
         let start = arg.unwrap_or_else(|| {
@@ -133,6 +151,7 @@ impl AshishApp {
             }
         });
         let applied = (cfg.dark, cfg.zoom);
+        let applied_look = (cfg.accent, cfg.bg_style, cfg.round, cfg.compact);
         AshishApp {
             ex: Explorer::new(start, cfg.show_hidden),
             tabs: vec![None],
@@ -151,6 +170,13 @@ impl AshishApp {
             drives: fsops::drives(),
             drives_at: Instant::now(),
             applied,
+            applied_look,
+            hub: IndexHub::new(),
+            vault_hide: false,
+            vault_pick: 0,
+            prev_v: false,
+            tree: HashSet::new(),
+            tree_cache: HashMap::new(),
             upd: Updater::new(),
             apps: fsops::open_with_apps(),
             devices: Arc::new(Mutex::new(Vec::new())),
@@ -275,8 +301,7 @@ impl AshishApp {
                 c.request_repaint();
             });
         }
-        self.search.poll();
-        self.lib.poll();
+        self.hub.poll();
         self.an.poll();
         self.cl.poll(&mut self.cfg, ctx);
 
@@ -298,7 +323,7 @@ impl AshishApp {
             }
             self.ex.refresh();
         }
-        if !self.jobs.is_empty() || self.search.is_busy() || self.lib.is_busy() || self.an.is_busy() || self.cl.is_busy() {
+        if !self.jobs.is_empty() || self.hub.busy() || self.an.is_busy() || self.cl.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
@@ -306,6 +331,12 @@ impl AshishApp {
     // ------------------------------------------------------------ shortcuts
     fn shortcuts(&mut self, ctx: &Context) -> Vec<Act> {
         let mut acts = Vec::new();
+        let v_edge = {
+            let now = clipboard::ctrl_v_down() && ctx.input(|i| i.focused);
+            let e = now && !self.prev_v;
+            self.prev_v = now;
+            e
+        };
         if ctx.wants_keyboard_input() {
             return acts;
         }
@@ -349,7 +380,7 @@ impl AshishApp {
         if ((cmd && key(Key::X)) || ev(|e| matches!(e, Event::Cut))) && !sel.is_empty() {
             acts.push(Act::Cut(sel.clone()));
         }
-        if (cmd && key(Key::V)) || ev(|e| matches!(e, Event::Paste(_))) {
+        if v_edge || (!cfg!(windows) && ((cmd && key(Key::V)) || ev(|e| matches!(e, Event::Paste(_))))) {
             acts.push(Act::Paste);
         }
         if cmd && key(Key::A) {
@@ -415,10 +446,6 @@ impl AshishApp {
     }
 
     // ------------------------------------------------------------ actions
-    fn in_locked_vault(&self, p: &std::path::Path) -> bool {
-        !self.vault_unlocked && self.cfg.vaults.iter().any(|v| p.starts_with(v))
-    }
-
     /// Returns Some(act) when it may proceed; otherwise opens the permission dialog.
     fn guard(&mut self, action: &str, paths: &[PathBuf], act: Act) -> Option<Act> {
         if self.bypass {
@@ -435,24 +462,25 @@ impl AshishApp {
     fn apply(&mut self, ctx: &Context, act: Act) {
         match act {
             Act::Navigate(p) => {
-                if self.in_locked_vault(&p) {
-                    self.tab = Tab::Vault;
-                    self.toast("Unlock the vault first");
-                    return;
-                }
+                let Some(Act::Navigate(p)) = self.vault_gate(&p.clone(), Act::Navigate(p)) else { return };
                 self.tab = Tab::Explorer;
                 self.ex.navigate(p);
             }
             Act::Open(p) => {
-                if self.in_locked_vault(&p) {
-                    self.tab = Tab::Vault;
-                    return;
-                }
-                if p.is_dir() {
+                let Some(Act::Open(p)) = self.vault_gate(&p.clone(), Act::Open(p)) else { return };
+                if mtp::is_mtp(&p) {
+                    let is_dir = self.ex.items.iter().find(|i| i.path == p).map(|i| i.is_dir).unwrap_or(false);
+                    if is_dir {
+                        self.tab = Tab::Explorer;
+                        self.ex.navigate(p);
+                    } else {
+                        self.open_mtp_file(p, ctx);
+                    }
+                } else if p.is_dir() {
                     self.tab = Tab::Explorer;
                     self.ex.navigate(p);
                 } else {
-                    fsops::open_path(&p);
+                    self.open_file(p);
                 }
             }
             Act::Reveal(p) => fsops::reveal(&p),
@@ -460,45 +488,37 @@ impl AshishApp {
                 let n = v.len();
                 self.clip = v;
                 self.clip_cut = false;
+                ctx.copy_text(clipboard::MARKER.to_string());
                 self.toast(format!("Copied {} item(s)", n));
             }
             Act::Cut(v) => {
                 let n = v.len();
                 self.clip = v;
                 self.clip_cut = true;
+                ctx.copy_text(clipboard::MARKER.to_string());
                 self.toast(format!("Cut {} item(s)", n));
             }
             Act::Paste => {
-                if !self.ex.is_home() {
+                if self.ex.is_home() {
+                    self.toast("Open a folder first");
+                } else {
                     let d = self.ex.cwd.clone();
-                    self.apply(ctx, Act::PasteInto(d));
+                    self.smart_paste(ctx, d);
                 }
             }
             Act::PasteInto(d) => {
-                if self.clip.is_empty() {
-                    return;
-                }
-                let paths = self.clip.clone();
-                let a = Act::PasteInto(d.clone());
-                if self.clip_cut {
-                    if self.guard("Move", &paths, a).is_none() {
-                        return;
-                    }
-                }
-                let job = fsops::spawn_paste(paths, d, self.clip_cut);
-                self.jobs.push(job);
-                if self.clip_cut {
-                    self.clip.clear();
-                }
+                let Some(Act::PasteInto(d)) = self.vault_gate(&d.clone(), Act::PasteInto(d)) else { return };
+                self.smart_paste(ctx, d);
             }
             Act::Transfer { paths, dest, copy } => {
+                let Some(Act::Transfer { paths, dest, copy }) = self.vault_gate(&dest.clone(), Act::Transfer { paths, dest, copy }) else { return };
                 if !copy {
                     let a = Act::Transfer { paths: paths.clone(), dest: dest.clone(), copy };
                     if self.guard("Move", &paths, a).is_none() {
                         return;
                     }
                 }
-                self.jobs.push(fsops::spawn_paste(paths, dest, !copy));
+                self.start_transfer(paths, dest, !copy);
             }
             Act::Duplicate(paths) => {
                 if let Some(parent) = paths.first().and_then(|p| p.parent()) {
@@ -516,6 +536,21 @@ impl AshishApp {
             }
             Act::Delete { paths, permanent } => {
                 if paths.is_empty() {
+                    return;
+                }
+                if paths.iter().all(|p| mtp::is_mtp(p)) {
+                    let job = Job::new("Deleting on phone".into());
+                    let h = job.handles();
+                    let ps = paths.clone();
+                    std::thread::spawn(move || {
+                        for p in ps {
+                            if let Err(e) = mtp::delete(&p) {
+                                *h.error.lock().unwrap() = Some(e);
+                            }
+                        }
+                        h.finished.store(true, Relaxed);
+                    });
+                    self.jobs.push(job);
                     return;
                 }
                 let a = Act::Delete { paths: paths.clone(), permanent };
@@ -539,12 +574,12 @@ impl AshishApp {
                 }
             }
             Act::NewFolder => {
-                if !self.ex.is_home() {
+                if !self.ex.is_home() && !mtp::is_mtp(&self.ex.cwd) {
                     self.dialog = Some(Dialog::NewFolder { text: "New folder".into() });
                 }
             }
             Act::NewFile => {
-                if !self.ex.is_home() {
+                if !self.ex.is_home() && !mtp::is_mtp(&self.ex.cwd) {
                     self.dialog = Some(Dialog::NewFile { text: "New Text Document.txt".into() });
                 }
             }
@@ -566,7 +601,10 @@ impl AshishApp {
                 self.tab = Tab::Analytics;
                 self.an.scan(p, ctx);
             }
-            Act::Refresh => self.ex.refresh(),
+            Act::Refresh => {
+                self.tree_cache.clear();
+                self.ex.refresh();
+            }
             Act::SaveConfig => config::save(&self.cfg),
             Act::NewTab(p) => self.new_tab(p),
             Act::NewWindow(p) => fsops::new_window(&p),
@@ -588,13 +626,13 @@ impl AshishApp {
             }
             Act::Extract { zip, here } => {
                 let dir = zip.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                let dest = if here {
-                    dir
+                if here {
+                    self.jobs.push(zipops::spawn_unzip(zip, dir));
                 } else {
                     let stem = zip.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Extracted".into());
-                    zipops::unique_dir(&dir, &stem)
-                };
-                self.jobs.push(zipops::spawn_unzip(zip, dest));
+                    let dest = zipops::unique_dir(&dir, &stem).display().to_string();
+                    self.dialog = Some(Dialog::Extract { zip, dest });
+                }
             }
             Act::Protect(p, on) => {
                 if on {
@@ -612,7 +650,10 @@ impl AshishApp {
                 self.tab = Tab::Vault;
             }
             Act::Undo => self.do_undo(),
-            Act::OpenDevices => fsops::open_this_pc_in_windows(),
+            Act::OpenDevice(n) => {
+                self.tab = Tab::Explorer;
+                self.ex.navigate(mtp::build(&[n]));
+            }
         }
     }
 
@@ -643,37 +684,244 @@ impl AshishApp {
         self.ex.refresh();
     }
 
+    // ------------------------------------------------------------ vault / transfer helpers
+    fn in_locked_vault_path(&self, p: &Path) -> bool {
+        !self.vault_unlocked && self.cfg.vaults.iter().any(|v| p.starts_with(v))
+    }
+
+    /// Returns Some(act) if allowed; otherwise asks for the vault password first.
+    fn vault_gate(&mut self, p: &Path, act: Act) -> Option<Act> {
+        if self.in_locked_vault_path(p) && !self.cfg.vault_hash.is_empty() {
+            self.dialog = Some(Dialog::VaultUnlock { pw: String::new(), msg: String::new(), act: Some(act) });
+            None
+        } else {
+            Some(act)
+        }
+    }
+
+    pub(crate) fn unlock_vaults(&mut self, pw: &str) -> bool {
+        if crate::panels::hash_pw(&self.cfg.vault_salt, pw) != self.cfg.vault_hash {
+            return false;
+        }
+        for v in &self.cfg.vaults {
+            let _ = fsops::vault_unlock(v);
+        }
+        self.vault_unlocked = true;
+        true
+    }
+
+    pub(crate) fn lock_vaults(&mut self) -> Option<String> {
+        let mut err = None;
+        for v in &self.cfg.vaults {
+            if let Err(e) = fsops::vault_lock(v) {
+                err = Some(format!("Could not lock '{}': {} (real locking needs an NTFS drive)", v.display(), e));
+            }
+        }
+        self.vault_unlocked = false;
+        if self.cfg.vaults.iter().any(|v| self.ex.cwd.starts_with(v)) {
+            self.ex.navigate(PathBuf::new());
+        }
+        err
+    }
+
+    pub(crate) fn start_transfer(&mut self, paths: Vec<PathBuf>, dest: PathBuf, cut: bool) {
+        if paths.iter().any(|p| mtp::is_mtp(p)) || mtp::is_mtp(&dest) {
+            let job = Job::new(format!("{} {} item(s) (phone)", if cut { "Moving" } else { "Copying" }, paths.len()));
+            let h = job.handles();
+            h.total.store(paths.len() as u64, Relaxed);
+            std::thread::spawn(move || {
+                let mut errs = Vec::new();
+                for p in &paths {
+                    let r = if mtp::is_mtp(p) {
+                        if mtp::is_mtp(&dest) {
+                            Err("Copying directly between two phones is not supported".to_string())
+                        } else {
+                            mtp::copy_from(p, &dest)
+                        }
+                    } else {
+                        mtp::copy_to(p, &dest)
+                    };
+                    match r {
+                        Ok(()) => {
+                            if cut {
+                                if mtp::is_mtp(p) {
+                                    let _ = mtp::delete(p);
+                                } else {
+                                    let _ = fsops::delete_permanent(&[p.clone()]);
+                                }
+                            }
+                        }
+                        Err(e) => errs.push(format!("{}: {}", p.display(), e)),
+                    }
+                    h.done.fetch_add(1, Relaxed);
+                }
+                if !errs.is_empty() {
+                    *h.error.lock().unwrap() = Some(errs.join("\n"));
+                }
+                h.finished.store(true, Relaxed);
+            });
+            self.jobs.push(job);
+        } else {
+            self.jobs.push(fsops::spawn_paste(paths, dest, cut));
+        }
+    }
+
+    fn open_mtp_file(&mut self, p: PathBuf, ctx: &Context) {
+        self.toast("Opening from the phone…");
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let tmp = std::env::temp_dir().join("AshishExplorer").join("phone");
+            let _ = std::fs::create_dir_all(&tmp);
+            if mtp::copy_from(&p, &tmp).is_ok() {
+                let newest = std::fs::read_dir(&tmp)
+                    .ok()
+                    .and_then(|rd| rd.flatten().filter_map(|e| e.metadata().ok().and_then(|m| m.modified().ok()).map(|t| (t, e.path()))).max_by_key(|x| x.0))
+                    .map(|x| x.1);
+                if let Some(f) = newest {
+                    fsops::open_path(&f);
+                }
+            }
+            c.request_repaint();
+        });
+    }
+
+    fn open_file(&mut self, p: PathBuf) {
+        let ext = util::ext_of(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        if let Some(pref) = self.cfg.open_pref.get(&ext).cloned() {
+            if pref == "default" {
+                fsops::open_path(&p);
+            } else {
+                fsops::open_with(&p, Path::new(&pref));
+            }
+            return;
+        }
+        if fsops::wants_choice(&ext) {
+            let apps = fsops::apps_for_ext(&ext, &self.apps);
+            if !apps.is_empty() {
+                self.dialog = Some(Dialog::OpenChoice { path: p, apps, remember: false });
+                return;
+            }
+        }
+        fsops::open_path(&p);
+    }
+
+    /// Paste whatever is newest: in-app copy, files copied in Windows Explorer / other apps, or an image (e.g. from Chrome).
+    fn smart_paste(&mut self, ctx: &Context, dest: PathBuf) {
+        match clipboard::read() {
+            SysClip::Internal => self.paste_internal(ctx, dest),
+            SysClip::Files(f) => {
+                self.start_transfer(f, dest, false);
+                self.toast("Pasting files…");
+            }
+            SysClip::Image { w, h, rgba } => {
+                if mtp::is_mtp(&dest) {
+                    self.toast("Pasting an image onto a phone is not supported");
+                } else {
+                    match clipboard::save_image(&dest, w, h, rgba) {
+                        Ok(p) => {
+                            self.undo.push(UndoOp::Created(p));
+                            self.toast("Pasted image");
+                            self.ex.refresh();
+                        }
+                        Err(e) => self.dialog = Some(Dialog::Message(e)),
+                    }
+                }
+            }
+            SysClip::Empty => {
+                if self.clip.is_empty() {
+                    self.toast("Clipboard is empty");
+                } else {
+                    self.paste_internal(ctx, dest);
+                }
+            }
+        }
+    }
+
+    fn paste_internal(&mut self, _ctx: &Context, d: PathBuf) {
+        if self.clip.is_empty() {
+            return;
+        }
+        let paths = self.clip.clone();
+        if self.clip_cut && self.guard("Move", &paths, Act::PasteInto(d.clone())).is_none() {
+            return;
+        }
+        self.start_transfer(paths, d, self.clip_cut);
+        if self.clip_cut {
+            self.clip.clear();
+        }
+    }
+
+    fn tree_children(&mut self, path: &Path) -> Vec<PathBuf> {
+        if let Some(v) = self.tree_cache.get(path) {
+            return v.clone();
+        }
+        let v = fsops::top_folders(path, 300);
+        self.tree_cache.insert(path.to_path_buf(), v.clone());
+        v
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tree_node(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>, path: &PathBuf, label: &str, icon: &str, depth: usize, dnd: (&Option<Vec<PathBuf>>, Option<egui::Pos2>, bool, bool)) {
+        let p = pal(self.cfg.dark);
+        let open = self.tree.contains(path);
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), egui::Sense::click());
+        let active = self.tab == Tab::Explorer && self.ex.cwd == *path;
+        if active || resp.hovered() {
+            ui.painter().rect_filled(rect, Rounding::same(8.0), if active { theme::accent().linear_multiply(0.22) } else { p.card_hi });
+        }
+        let x0 = rect.left() + 4.0 + depth as f32 * 14.0;
+        let chev = egui::Rect::from_min_size(egui::pos2(x0, rect.top() + 5.0), vec2(18.0, 18.0));
+        widgets::chevron(ui.painter(), chev, open, p.dim);
+        ui.painter().text(egui::pos2(x0 + 30.0, rect.center().y), Align2::CENTER_CENTER, icon, egui::FontId::proportional(14.0), if icon == "📁" { theme::ORANGE } else { p.dim });
+        ui.painter().text(egui::pos2(x0 + 44.0, rect.center().y), Align2::LEFT_CENTER, util::truncate_middle(label, 20usize.saturating_sub(depth * 2).max(10)), egui::FontId::proportional(13.5), p.text);
+        let mut toggle = false;
+        if resp.clicked() {
+            match resp.interact_pointer_pos() {
+                Some(pp) if chev.expand(4.0).contains(pp) => toggle = true,
+                _ => acts.push(Act::Navigate(path.clone())),
+            }
+        }
+        if let Some((d, pp)) = dnd.0.as_ref().zip(dnd.1) {
+            if dnd.2 && rect.contains(pp) {
+                acts.push(Act::Transfer { paths: d.clone(), dest: path.clone(), copy: dnd.3 });
+            }
+        }
+        if toggle {
+            if !self.tree.remove(path) {
+                self.tree.insert(path.clone());
+            }
+        }
+        if self.tree.contains(path) && depth < 8 {
+            for c in self.tree_children(path) {
+                let name = c.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.tree_node(ui, acts, &c, &name, "📁", depth + 1, dnd);
+            }
+        }
+    }
+
     // ------------------------------------------------------------ sidebar
     fn sidebar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>, collapsed: bool) {
         let p = pal(self.cfg.dark);
         ui.horizontal(|ui| {
-            ui.add(egui::Image::new(egui::include_image!("../assets/logo.png")).fit_to_exact_size(vec2(40.0, 40.0)).rounding(Rounding::same(10.0)));
+            ui.add(egui::Image::new(egui::include_image!("../assets/logo.png")).fit_to_exact_size(vec2(42.0, 42.0)).rounding(Rounding::same(11.0)));
             if !collapsed {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new("Ashish").strong().size(18.0));
-                    ui.label(RichText::new("EXPLORER").size(12.0).color(ACCENT).strong());
+                    ui.label(RichText::new("Ashish").strong().size(19.0));
+                    ui.label(RichText::new("EXPLORER").size(12.0).color(theme::accent()).strong());
                 });
             }
         });
         ui.add_space(8.0);
-        for (tab, icon, label) in [
-            (Tab::Explorer, "📁", "Explorer"),
-            (Tab::Search, "🔍", "Smart Search"),
-            (Tab::Library, "🖼", "Library"),
-            (Tab::Analytics, "📊", "Analytics"),
-            (Tab::Cleaner, "🧹", "Cleaner"),
-            (Tab::Vault, "🔒", "Private Vault"),
-            (Tab::Protection, "🛡", "Protection"),
-            (Tab::Settings, "⚙", "Settings"),
-        ] {
+        for id in self.cfg.nav_order.clone() {
+            if self.cfg.nav_hidden.contains(&id) && id != 7 {
+                continue;
+            }
+            let Some((tab, icon, label)) = nav_item(id) else { continue };
             if widgets::nav_button(ui, icon, label, self.tab == tab, collapsed).clicked() {
                 self.tab = tab;
                 if tab == Tab::Search {
                     self.search.focus = true;
-                }
-                if tab == Tab::Library {
-                    self.lib.focus = false;
                 }
             }
         }
@@ -686,7 +934,7 @@ impl AshishApp {
         let ptr = ui.input(|i| i.pointer.hover_pos());
         let ctrl = ui.input(|i| i.modifiers.command);
         let drag = self.ex.drag.clone();
-        let mut place = |ui: &mut egui::Ui, acts: &mut Vec<Act>, icon: &str, name: &str, path: PathBuf, active: bool| {
+        let place = |ui: &mut egui::Ui, acts: &mut Vec<Act>, icon: &str, name: &str, path: PathBuf, active: bool| {
             let r = widgets::place_item(ui, icon, name, active);
             if r.clicked() {
                 acts.push(Act::Navigate(path.clone()));
@@ -699,15 +947,17 @@ impl AshishApp {
             r
         };
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            widgets::small_title(ui, "Quick access");
-            if widgets::place_item(ui, "🖥", "This PC", self.tab == Tab::Explorer && self.ex.is_home()).clicked() {
-                acts.push(Act::Navigate(PathBuf::new()));
+            if self.cfg.sec_quick {
+                widgets::small_title(ui, "Quick access");
+                if widgets::place_item(ui, "🖥", "This PC", self.tab == Tab::Explorer && self.ex.is_home()).clicked() {
+                    acts.push(Act::Navigate(PathBuf::new()));
+                }
+                for (icon, name, path) in fsops::quick_places(&self.cfg.default_drive) {
+                    let active = self.tab == Tab::Explorer && self.ex.cwd == path;
+                    place(ui, acts, icon, name, path, active);
+                }
             }
-            for (icon, name, path) in fsops::quick_places(&self.cfg.default_drive) {
-                let active = self.tab == Tab::Explorer && self.ex.cwd == path;
-                place(ui, acts, icon, name, path, active);
-            }
-            if !self.cfg.favorites.is_empty() {
+            if self.cfg.sec_favs && !self.cfg.favorites.is_empty() {
                 widgets::small_title(ui, "Favorites");
                 let mut remove: Option<usize> = None;
                 for (i, f) in self.cfg.favorites.iter().enumerate() {
@@ -726,13 +976,20 @@ impl AshishApp {
                 }
             }
             widgets::small_title(ui, "Drives");
-            for d in &self.drives {
-                let active = self.tab == Tab::Explorer && self.ex.cwd == d.mount;
-                place(ui, acts, "💾", &d.display(), d.mount.clone(), active);
-                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
-                let bar = egui::Rect::from_min_size(rect.min + vec2(10.0, 0.0), vec2(rect.width() - 20.0, 4.0));
-                ui.painter().rect_filled(bar, 2.0, p.border);
-                ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, vec2(bar.width() * d.pct(), bar.height())), 2.0, theme::usage_color(d.pct()));
+            if self.cfg.sec_tree {
+                let drives = self.drives.clone();
+                for d in &drives {
+                    self.tree_node(ui, acts, &d.mount, &d.display(), "💾", 0, (&drag, ptr, released, ctrl));
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), egui::Sense::hover());
+                    let bar = egui::Rect::from_min_size(rect.min + vec2(26.0, 0.0), vec2(rect.width() - 36.0, 3.0));
+                    ui.painter().rect_filled(bar, 2.0, p.border);
+                    ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, vec2(bar.width() * d.pct(), bar.height())), 2.0, theme::usage_color(d.pct()));
+                }
+            } else {
+                for d in &self.drives {
+                    let active = self.tab == Tab::Explorer && self.ex.cwd == d.mount;
+                    place(ui, acts, "💾", &d.display(), d.mount.clone(), active);
+                }
             }
         });
     }
@@ -752,7 +1009,7 @@ impl AshishApp {
             ui.separator();
             match &self.toast {
                 Some((s, _)) => {
-                    ui.label(RichText::new(s).color(ACCENT));
+                    ui.label(RichText::new(s).color(accent()));
                 }
                 None => {
                     if !self.clip.is_empty() {
@@ -766,7 +1023,7 @@ impl AshishApp {
             let st = self.upd.state.lock().unwrap().clone();
             match st {
                 updater::State::Available { version, url } => {
-                    let b = Button::new(RichText::new(format!("⬆ Update v{version} available - click to install")).color(egui::Color32::WHITE).strong()).fill(ACCENT);
+                    let b = Button::new(RichText::new(format!("⬆ Update v{version} available - click to install")).color(egui::Color32::WHITE).strong()).fill(accent());
                     if ui.add(b).clicked() {
                         self.upd.install(url, ctx);
                     }
@@ -817,6 +1074,10 @@ impl AshishApp {
         let mut next: Option<Dialog> = None;
         let mut run: Option<Act> = None;
         let mut undo_push: Option<UndoOp> = None;
+        let mut run_extract: Option<(PathBuf, PathBuf)> = None;
+        let mut unlock_try: Option<(String, Option<Act>)> = None;
+        let mut choose: Option<(PathBuf, Option<PathBuf>, bool)> = None;
+        let mut chooser: Option<PathBuf> = None;
         let cwd = self.ex.cwd.clone();
         let anchor = |w: Window<'static>| w.collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]);
 
@@ -949,6 +1210,78 @@ impl AshishApp {
                     }
                 });
             }
+            Dialog::Extract { zip, dest } => {
+                anchor(Window::new("Extract to…")).show(ctx, |ui| {
+                    ui.set_min_width(480.0);
+                    ui.label(format!("Extract '{}' to this folder:", zip.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+                    ui.horizontal(|ui| {
+                        ui.add(TextEdit::singleline(dest).desired_width(360.0).margin(vec2(10.0, 8.0)));
+                        if ui.button("Browse…").clicked() {
+                            if let Some(f) = fsops::pick_folder() {
+                                *dest = f.display().to_string();
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if widgets::primary_button(ui, "Extract", true).clicked() {
+                            run_extract = Some((zip.clone(), PathBuf::from(dest.trim())));
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            }
+            Dialog::VaultUnlock { pw, msg, act } => {
+                anchor(Window::new("🔒 Vault locked")).show(ctx, |ui| {
+                    ui.label("This folder is in your private vault. Enter the vault password to continue.");
+                    let r = ui.add(TextEdit::singleline(pw).password(true).desired_width(340.0).margin(vec2(12.0, 10.0)));
+                    if ui.memory(|m| m.focused().is_none()) {
+                        r.request_focus();
+                    }
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if !msg.is_empty() {
+                        ui.colored_label(theme::RED, msg.as_str());
+                    }
+                    ui.horizontal(|ui| {
+                        if widgets::primary_button(ui, "Unlock", true).clicked() || enter {
+                            unlock_try = Some((pw.clone(), act.take()));
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            }
+            Dialog::OpenChoice { path, apps, remember } => {
+                anchor(Window::new("Open with")).show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    ui.label(RichText::new(&name).strong().size(16.0));
+                    ui.label(RichText::new("Choose how to open this file:").color(pal(true).dim));
+                    ui.add_space(4.0);
+                    for (n, a) in apps.iter() {
+                        if ui.add_sized([ui.available_width(), 38.0], Button::new(n)).clicked() {
+                            choose = Some((path.clone(), Some(a.clone()), *remember));
+                            keep = false;
+                        }
+                    }
+                    if ui.add_sized([ui.available_width(), 38.0], Button::new("Default app")).clicked() {
+                        choose = Some((path.clone(), None, *remember));
+                        keep = false;
+                    }
+                    if ui.button("Choose another app…").clicked() {
+                        chooser = Some(path.clone());
+                        keep = false;
+                    }
+                    ui.checkbox(remember, format!("Always use this choice for .{} files", util::ext_of(&name)));
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                });
+            }
             Dialog::Message(m) => {
                 anchor(Window::new("Ashish Explorer")).show(ctx, |ui| {
                     ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
@@ -1028,61 +1361,115 @@ impl AshishApp {
             self.apply(ctx, a);
             self.bypass = false;
         }
+        if let Some((zip, dest)) = run_extract {
+            self.jobs.push(zipops::spawn_unzip(zip, dest));
+        }
+        if let Some((pw, act)) = unlock_try {
+            if self.unlock_vaults(&pw) {
+                self.toast("Vault unlocked");
+                if let Some(a) = act {
+                    self.apply(ctx, a);
+                }
+            } else {
+                self.dialog = Some(Dialog::VaultUnlock { pw: String::new(), msg: "Wrong password.".into(), act });
+            }
+        }
+        if let Some((path, app, remember)) = choose {
+            let ext = util::ext_of(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            match &app {
+                Some(a) => fsops::open_with(&path, a),
+                None => fsops::open_path(&path),
+            }
+            if remember {
+                self.cfg.open_pref.insert(ext, app.map(|a| a.display().to_string()).unwrap_or_else(|| "default".into()));
+                config::save(&self.cfg);
+            }
+        }
+        if let Some(p) = chooser {
+            fsops::open_with_chooser(&p);
+        }
     }
+}
+
+pub fn nav_item(id: u8) -> Option<(Tab, &'static str, &'static str)> {
+    Some(match id {
+        0 => (Tab::Explorer, "📁", "Explorer"),
+        1 => (Tab::Search, "🔍", "Smart Search"),
+        2 => (Tab::Library, "🖼", "Library"),
+        3 => (Tab::Analytics, "📊", "Analytics"),
+        4 => (Tab::Cleaner, "🧹", "Cleaner"),
+        5 => (Tab::Vault, "🔒", "Private Vault"),
+        6 => (Tab::Protection, "🛡", "Protection"),
+        7 => (Tab::Settings, "⚙", "Settings"),
+        _ => return None,
+    })
 }
 
 impl eframe::App for AshishApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        if self.applied.0 != self.cfg.dark {
+        let look = (self.cfg.accent, self.cfg.bg_style, self.cfg.round, self.cfg.compact);
+        if self.applied.0 != self.cfg.dark || self.applied_look != look {
+            theme::set_look(look.0, look.1, look.2, look.3);
             theme::apply(ctx, self.cfg.dark);
             self.applied.0 = self.cfg.dark;
+            self.applied_look = look;
         }
         if (self.applied.1 - self.cfg.zoom).abs() > 0.001 {
             ctx.set_zoom_factor(self.cfg.zoom.clamp(0.7, 2.0));
             self.applied.1 = self.cfg.zoom;
         }
+        if self.cfg.index_on_start && !self.hub.started {
+            self.hub.start(&self.drives, self.cfg.vaults.clone(), false, ctx);
+        }
         self.poll(ctx);
         self.upd.tick(ctx);
         self.ex.blocked = if self.vault_unlocked { Vec::new() } else { self.cfg.vaults.clone() };
-        self.search.skip = self.cfg.vaults.clone();
-        self.lib.skip = self.cfg.vaults.clone();
         let p = pal(self.cfg.dark);
         let mut acts = self.shortcuts(ctx);
 
-        // OS file drop (from Windows Explorer into this window)
+        // files dragged in from Windows Explorer
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() && self.tab == Tab::Explorer && !self.ex.is_home() {
             let d = self.ex.cwd.clone();
-            self.jobs.push(fsops::spawn_paste(dropped, d, false));
+            self.start_transfer(dropped, d, false);
+        }
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let r = ctx.screen_rect();
+            egui::Area::new(Id::new("drop_hint")).order(Order::Foreground).fixed_pos(r.center() - vec2(170.0, 30.0)).interactable(false).show(ctx, |ui| {
+                Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(RichText::new("📥  Drop files or folders to copy here").size(18.0));
+                });
+            });
         }
 
         let collapsed = self.collapsed || ctx.screen_rect().width() < 1050.0;
-        egui::SidePanel::left("side")
-            .exact_width(if collapsed { 72.0 } else { 248.0 })
+        let side = if self.cfg.sidebar_right { egui::SidePanel::right("side") } else { egui::SidePanel::left("side") };
+        side.exact_width(if collapsed { 74.0 } else { 252.0 })
             .resizable(false)
             .frame(Frame::none().fill(p.panel).inner_margin(Margin::same(12.0)))
             .show(ctx, |ui| self.sidebar(ui, &mut acts, collapsed));
 
         egui::TopBottomPanel::bottom("status")
-            .exact_height(32.0)
+            .exact_height(34.0)
             .frame(Frame::none().fill(p.panel).inner_margin(Margin::symmetric(12.0, 2.0)))
             .show(ctx, |ui| self.status_bar(ui, ctx));
 
-        egui::CentralPanel::default().frame(Frame::none().fill(p.bg).inner_margin(Margin::same(16.0))).show(ctx, |ui| match self.tab {
+        egui::CentralPanel::default().frame(Frame::none().fill(p.bg).inner_margin(Margin::same(18.0))).show(ctx, |ui| match self.tab {
             Tab::Explorer => {
                 self.tab_bar(ui);
                 ui.add_space(4.0);
                 let devices = self.devices.lock().unwrap().clone();
-                let cx = UiCtx { can_paste: !self.clip.is_empty(), drives: &self.drives, devices: &devices, apps: &self.apps };
+                let vaults = self.cfg.vaults.clone();
+                let cx = UiCtx { can_paste: true, drives: &self.drives, devices: &devices, apps: &self.apps, vaults: &vaults };
                 let a = self.ex.ui(ui, &mut self.cfg, &cx);
                 acts.extend(a);
             }
             Tab::Search => {
-                let a = self.search.ui(ui, ctx, &self.drives, &self.ex.cwd);
+                let a = self.search.ui(ui, ctx, &self.drives, &self.ex.cwd, &mut self.hub, &self.cfg.vaults);
                 acts.extend(a);
             }
             Tab::Library => {
-                let a = self.lib.ui(ui, ctx, &self.drives, &self.ex.cwd);
+                let a = self.lib.ui(ui, ctx, &self.drives, &self.ex.cwd, &mut self.hub, &self.cfg.vaults);
                 acts.extend(a);
             }
             Tab::Analytics => {
@@ -1098,7 +1485,6 @@ impl eframe::App for AshishApp {
             Tab::Settings => self.settings_ui(ui, ctx),
         });
 
-        // drag ghost
         if let Some(d) = &self.ex.drag {
             if let Some(pp) = ctx.input(|i| i.pointer.hover_pos()) {
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1117,6 +1503,12 @@ impl eframe::App for AshishApp {
         }
         if ctx.input(|i| i.pointer.any_released()) {
             self.ex.drag = None;
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        for v in &self.cfg.vaults {
+            let _ = fsops::vault_lock(v);
         }
     }
 }

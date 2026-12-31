@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -18,6 +19,20 @@ pub struct Config {
     pub vaults: Vec<PathBuf>,
     pub vault_salt: String,
     pub vault_hash: String,
+    // look & layout
+    pub accent: u8,
+    pub bg_style: u8,
+    pub round: u8,
+    pub compact: bool,
+    pub sidebar_right: bool,
+    pub nav_order: Vec<u8>,
+    pub nav_hidden: Vec<u8>,
+    pub sec_tree: bool,
+    pub sec_quick: bool,
+    pub sec_favs: bool,
+    pub preview_pos: u8, // 0 right, 1 bottom
+    pub index_on_start: bool,
+    pub open_pref: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -37,6 +52,19 @@ impl Default for Config {
             vaults: Vec::new(),
             vault_salt: String::new(),
             vault_hash: String::new(),
+            accent: 0,
+            bg_style: 0,
+            round: 12,
+            compact: false,
+            sidebar_right: false,
+            nav_order: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            nav_hidden: Vec::new(),
+            sec_tree: true,
+            sec_quick: true,
+            sec_favs: true,
+            preview_pos: 0,
+            index_on_start: true,
+            open_pref: BTreeMap::new(),
         }
     }
 }

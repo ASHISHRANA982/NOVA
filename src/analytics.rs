@@ -13,7 +13,7 @@ use egui::{
 
 use crate::app::Act;
 use crate::fsops::{self, DriveInfo};
-use crate::theme::{self, pal, ACCENT, PALETTE};
+use crate::theme::{self, pal, accent, PALETTE};
 use crate::util::{self, Category};
 use crate::widgets;
 
@@ -333,7 +333,7 @@ impl Analytics {
                             ui.label(RichText::new(d.display()).strong().size(16.0));
                             ui.label(RichText::new(format!("Total  {}", util::human_size(d.total))).color(p.dim));
                             ui.label(RichText::new(format!("Used   {}", util::human_size(d.used()))).color(theme::ORANGE));
-                            ui.label(RichText::new(format!("Free   {}", util::human_size(d.free))).color(ACCENT));
+                            ui.label(RichText::new(format!("Free   {}", util::human_size(d.free))).color(accent()));
                         });
                     } else {
                         ui.label("No drive info");

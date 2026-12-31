@@ -4,7 +4,11 @@
 mod analytics;
 mod app;
 mod cleaner;
+mod clipboard;
 mod config;
+mod index;
+mod mtp;
+mod pdf;
 mod explorer;
 mod fsops;
 mod search;

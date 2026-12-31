@@ -286,6 +286,11 @@ pub fn open_with_apps() -> Vec<(String, PathBuf)> {
         ("VLC media player", vec![format!("{pf}\\VideoLAN\\VLC\\vlc.exe"), format!("{pf86}\\VideoLAN\\VLC\\vlc.exe")]),
         ("VS Code", vec![format!("{local}\\Programs\\Microsoft VS Code\\Code.exe"), format!("{pf}\\Microsoft VS Code\\Code.exe")]),
         ("Notepad++", vec![format!("{pf}\\Notepad++\\notepad++.exe"), format!("{pf86}\\Notepad++\\notepad++.exe")]),
+        ("Word", vec![format!("{pf}\\Microsoft Office\\root\\Office16\\WINWORD.EXE"), format!("{pf86}\\Microsoft Office\\root\\Office16\\WINWORD.EXE"), format!("{pf}\\Microsoft Office\\Office16\\WINWORD.EXE")]),
+        ("Excel", vec![format!("{pf}\\Microsoft Office\\root\\Office16\\EXCEL.EXE"), format!("{pf86}\\Microsoft Office\\root\\Office16\\EXCEL.EXE")]),
+        ("PowerPoint", vec![format!("{pf}\\Microsoft Office\\root\\Office16\\POWERPNT.EXE"), format!("{pf86}\\Microsoft Office\\root\\Office16\\POWERPNT.EXE")]),
+        ("LibreOffice", vec![format!("{pf}\\LibreOffice\\program\\soffice.exe")]),
+        ("WordPad", vec![format!("{pf}\\Windows NT\\Accessories\\wordpad.exe")]),
         ("Adobe Acrobat", vec![format!("{pf}\\Adobe\\Acrobat DC\\Acrobat\\Acrobat.exe"), format!("{pf86}\\Adobe\\Acrobat Reader DC\\Reader\\AcroRd32.exe")]),
     ];
     let mut v = Vec::new();
@@ -326,8 +331,8 @@ pub fn new_window(path: &Path) {
 }
 
 /// Phones / cameras connected over USB (MTP). They have no drive letter.
-#[cfg(windows)]
-pub fn portable_devices() -> Vec<String> {
+#[cfg(any())]
+pub fn portable_devices_old() -> Vec<String> {
     use std::os::windows::process::CommandExt;
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", "Get-PnpDevice -Class WPD -PresentOnly -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FriendlyName"])
@@ -342,12 +347,12 @@ pub fn portable_devices() -> Vec<String> {
         Err(_) => Vec::new(),
     }
 }
-#[cfg(not(windows))]
 pub fn portable_devices() -> Vec<String> {
-    Vec::new()
+    crate::mtp::devices()
 }
 
 /// Opens Windows' own "This PC" where phones can be browsed.
+#[allow(dead_code)]
 pub fn open_this_pc_in_windows() {
     let _ = std::process::Command::new("explorer").arg("shell:MyComputerFolder").spawn();
 }
@@ -695,4 +700,83 @@ pub fn props_for(path: &Path) -> Props {
         accessed: meta.as_ref().and_then(|m| m.accessed().ok()),
         readonly: meta.map(|m| m.permissions().readonly()).unwrap_or(false),
     }
+}
+
+// ---------------------------------------------------------------- vault locking (NTFS permissions)
+
+#[cfg(windows)]
+fn icacls(p: &Path, args: &[String]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("icacls")
+        .arg(p)
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+/// Deny this Windows user all access (Explorer, cmd, any program) until unlocked.
+#[cfg(windows)]
+pub fn vault_lock(p: &Path) -> Result<(), String> {
+    let user = std::env::var("USERNAME").map_err(|e| e.to_string())?;
+    icacls(p, &["/deny".into(), format!("{user}:(OI)(CI)F")])
+}
+#[cfg(not(windows))]
+pub fn vault_lock(_p: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn vault_unlock(p: &Path) -> Result<(), String> {
+    let user = std::env::var("USERNAME").map_err(|e| e.to_string())?;
+    icacls(p, &["/remove:d".into(), user])
+}
+#[cfg(not(windows))]
+pub fn vault_unlock(_p: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+// ---------------------------------------------------------------- native dialogs
+
+#[cfg(windows)]
+pub fn pick_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new().pick_folder()
+}
+#[cfg(not(windows))]
+pub fn pick_folder() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+pub fn pick_files() -> Vec<PathBuf> {
+    rfd::FileDialog::new().pick_files().unwrap_or_default()
+}
+#[cfg(not(windows))]
+pub fn pick_files() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Apps (by detected name) suitable for a file extension.
+pub fn apps_for_ext(ext: &str, apps: &[(String, PathBuf)]) -> Vec<(String, PathBuf)> {
+    let names: &[&str] = match ext {
+        "txt" | "md" | "log" | "json" | "xml" | "ini" | "cfg" | "yaml" | "yml" | "toml" | "bat" | "cmd" | "sql" | "java" | "py" | "js" | "ts" | "html" | "css" | "c" | "cpp" | "h" | "rs" => {
+            &["Notepad", "Notepad++", "VS Code", "Word", "WordPad"]
+        }
+        "csv" => &["Excel", "Notepad", "VS Code"],
+        "doc" | "docx" | "rtf" | "odt" => &["Word", "WordPad", "LibreOffice"],
+        "xls" | "xlsx" | "ods" => &["Excel", "LibreOffice"],
+        "ppt" | "pptx" | "odp" => &["PowerPoint", "LibreOffice"],
+        "pdf" => &["Microsoft Edge", "Google Chrome", "Adobe Acrobat", "Firefox", "Word"],
+        _ => &[],
+    };
+    names.iter().filter_map(|n| apps.iter().find(|a| a.0 == *n).cloned()).collect()
+}
+
+pub fn wants_choice(ext: &str) -> bool {
+    !apps_for_ext(ext, &[("x".to_string(), PathBuf::new())]).is_empty() || matches!(ext, "txt" | "md" | "log" | "json" | "xml" | "csv" | "doc" | "docx" | "rtf" | "odt" | "xls" | "xlsx" | "ppt" | "pptx" | "pdf" | "ini" | "cfg" | "yaml" | "yml" | "toml" | "bat" | "cmd" | "sql" | "html" | "css")
 }

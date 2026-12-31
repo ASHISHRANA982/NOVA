@@ -10,6 +10,10 @@ USB phone detection, Smart Search, Library (all images/videos/documents/audio on
 Cleaner + Duplicate Finder, password-protected Private Vault, Protection Manager with permission prompts,
 dark/light theme, auto-update from GitHub Releases.
 
+## What's new in this update
+Phone browsing inside the app, paste from Windows/Chrome (Ctrl+V), real vault locking (NTFS), folder tree sidebar,
+PDF preview, Extract-to dialog with Browse, Open-with choice dialog, saved one-time file index, customizable layout and colors.
+
 ## Setup
 1. Open `src/updater.rs` and set `REPO` to `your-username/your-repo` (public repo).
 2. Upload this whole folder to GitHub (keep `.github`). Repo -> Settings -> Actions -> General ->

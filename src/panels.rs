@@ -12,7 +12,7 @@ use crate::updater;
 use crate::util;
 use crate::widgets;
 
-fn hash_pw(salt: &str, pw: &str) -> String {
+pub(crate) fn hash_pw(salt: &str, pw: &str) -> String {
     blake3::hash(format!("{salt}:{pw}:ashish-explorer").as_bytes()).to_hex().to_string()
 }
 
@@ -66,8 +66,8 @@ impl AshishApp {
                 let r = pw_field(ui, &mut self.vault_pw, "Vault password");
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if widgets::primary_button(ui, "Unlock", true).clicked() || enter {
-                    if hash_pw(&self.cfg.vault_salt, &self.vault_pw) == self.cfg.vault_hash {
-                        self.vault_unlocked = true;
+                    let pw = self.vault_pw.clone();
+                    if self.unlock_vaults(&pw) {
                         self.vault_msg.clear();
                     } else {
                         self.vault_msg = "Wrong password.".into();
@@ -95,10 +95,10 @@ impl AshishApp {
         theme::card_frame(dark).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("🔓 Unlocked").strong().color(theme::ACCENT).size(17.0));
+                ui.label(RichText::new("🔓 Unlocked").strong().color(theme::accent()).size(17.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Lock now").clicked() {
-                        self.vault_unlocked = false;
+                    if ui.button("Lock now").on_hover_text("Blocks the folders for every program (Explorer, cmd...)").clicked() {
+                        self.vault_msg = self.lock_vaults().unwrap_or_else(|| "Vault locked.".into());
                     }
                 });
             });
@@ -111,6 +111,7 @@ impl AshishApp {
                     self.vault_target = Some(self.ex.cwd.clone());
                 }
             });
+            ui.checkbox(&mut self.vault_hide, "Also hide the folder (unchecked: it stays visible here but is locked)");
             ui.horizontal(|ui| {
                 ui.add(TextEdit::singleline(&mut self.vault_name).desired_width(260.0).margin(vec2(12.0, 10.0)));
                 if widgets::primary_button(ui, "🔒 Create hidden folder", !target.as_os_str().is_empty()).clicked() {
@@ -120,7 +121,9 @@ impl AshishApp {
                     } else {
                         match fsops::create_folder(&target, &name) {
                             Ok(path) => {
-                                fsops::set_hidden_system(&path);
+                                if self.vault_hide {
+                                    fsops::set_hidden_system(&path);
+                                }
                                 self.cfg.vaults.push(path);
                                 config::save(&self.cfg);
                                 self.vault_msg = format!("Created hidden folder '{name}'.");
@@ -133,7 +136,9 @@ impl AshishApp {
             let sel = self.ex.selected_paths();
             if sel.len() == 1 && sel[0].is_dir() && !self.cfg.vaults.contains(&sel[0]) {
                 if ui.button(format!("Make '{}' (selected in Explorer) private", sel[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())).clicked() {
-                    fsops::set_hidden_system(&sel[0]);
+                    if self.vault_hide {
+                        fsops::set_hidden_system(&sel[0]);
+                    }
                     self.cfg.vaults.push(sel[0].clone());
                     config::save(&self.cfg);
                     self.ex.refresh();
@@ -141,6 +146,41 @@ impl AshishApp {
             }
         });
         ui.add_space(8.0);
+        if !self.cfg.vaults.is_empty() {
+            let mut move_in: Vec<PathBuf> = Vec::new();
+            theme::card_frame(dark).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Move files or folders into a vault").strong().size(16.0));
+                ui.label(RichText::new("Browse and pick what to protect. Items are moved (not copied) into the chosen vault folder.").size(12.5).color(p.dim));
+                self.vault_pick = self.vault_pick.min(self.cfg.vaults.len() - 1);
+                let cur = self.cfg.vaults[self.vault_pick].display().to_string();
+                ComboBox::from_id_salt("vaultpick").width(420.0).selected_text(cur).show_ui(ui, |ui| {
+                    for (i, v) in self.cfg.vaults.iter().enumerate() {
+                        ui.selectable_value(&mut self.vault_pick, i, v.display().to_string());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("📄 Browse files…").clicked() {
+                        move_in = fsops::pick_files();
+                    }
+                    if ui.button("📁 Browse folder…").clicked() {
+                        if let Some(f) = fsops::pick_folder() {
+                            move_in = vec![f];
+                        }
+                    }
+                    let sel = self.ex.selected_paths();
+                    if ui.add_enabled(!sel.is_empty(), Button::new("Move selected from Explorer")).clicked() {
+                        move_in = sel;
+                    }
+                });
+            });
+            if !move_in.is_empty() {
+                let dest = self.cfg.vaults[self.vault_pick].clone();
+                self.start_transfer(move_in, dest, true);
+                self.vault_msg = "Moving into the vault…".into();
+            }
+            ui.add_space(8.0);
+        }
         theme::card_frame(dark).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Your private folders").strong().size(16.0));
@@ -344,6 +384,110 @@ impl AshishApp {
                     changed |= ui.selectable_value(&mut self.cfg.icon_size, 2, "Large").changed();
                 });
                 changed |= ui.checkbox(&mut self.cfg.grid_view, "Use large icon grid view by default").changed();
+            });
+            ui.add_space(8.0);
+            theme::card_frame(dark).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Look & layout - arrange it your way").strong().size(17.0));
+                ui.horizontal(|ui| {
+                    ui.label("Accent color");
+                    for (i, (name, col)) in theme::ACCENTS.iter().enumerate() {
+                        let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::click());
+                        ui.painter().circle_filled(r.center(), 11.0, *col);
+                        if self.cfg.accent as usize == i {
+                            ui.painter().circle_stroke(r.center(), 14.0, egui::Stroke::new(2.0_f32, p.text));
+                        }
+                        if resp.on_hover_text(*name).clicked() {
+                            self.cfg.accent = i as u8;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Background");
+                    changed |= ui.selectable_value(&mut self.cfg.bg_style, 0, "Midnight").changed();
+                    changed |= ui.selectable_value(&mut self.cfg.bg_style, 1, "Slate").changed();
+                    changed |= ui.selectable_value(&mut self.cfg.bg_style, 2, "OLED black").changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Corner roundness");
+                    let mut r = self.cfg.round as f32;
+                    if ui.add(Slider::new(&mut r, 4.0..=22.0)).changed() {
+                        self.cfg.round = r as u8;
+                        changed = true;
+                    }
+                });
+                changed |= ui.checkbox(&mut self.cfg.compact, "Compact density (smaller spacing)").changed();
+                ui.horizontal(|ui| {
+                    ui.label("Sidebar position");
+                    changed |= ui.selectable_value(&mut self.cfg.sidebar_right, false, "Left").changed();
+                    changed |= ui.selectable_value(&mut self.cfg.sidebar_right, true, "Right").changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Preview pane position");
+                    changed |= ui.selectable_value(&mut self.cfg.preview_pos, 0, "Right").changed();
+                    changed |= ui.selectable_value(&mut self.cfg.preview_pos, 1, "Bottom").changed();
+                });
+                ui.label("Sidebar sections");
+                ui.horizontal(|ui| {
+                    changed |= ui.checkbox(&mut self.cfg.sec_quick, "Quick access").changed();
+                    changed |= ui.checkbox(&mut self.cfg.sec_favs, "Favorites").changed();
+                    changed |= ui.checkbox(&mut self.cfg.sec_tree, "Drive folder tree").changed();
+                });
+                ui.add_space(4.0);
+                ui.label("Menu order (use Up / Down, untick to hide)");
+                let order = self.cfg.nav_order.clone();
+                for (pos, id) in order.iter().enumerate() {
+                    let Some((_, icon, label)) = crate::app::nav_item(*id) else { continue };
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{icon}  {label}"));
+                        if ui.add_enabled(pos > 0, Button::new("Up")).clicked() {
+                            self.cfg.nav_order.swap(pos, pos - 1);
+                            changed = true;
+                        }
+                        if ui.add_enabled(pos + 1 < order.len(), Button::new("Down")).clicked() {
+                            self.cfg.nav_order.swap(pos, pos + 1);
+                            changed = true;
+                        }
+                        if *id != 7 {
+                            let mut shown = !self.cfg.nav_hidden.contains(id);
+                            if ui.checkbox(&mut shown, "Show").changed() {
+                                if shown {
+                                    self.cfg.nav_hidden.retain(|x| x != id);
+                                } else {
+                                    self.cfg.nav_hidden.push(*id);
+                                }
+                                changed = true;
+                            }
+                        }
+                    });
+                }
+                if ui.button("Reset layout").clicked() {
+                    let d = config::Config::default();
+                    self.cfg.accent = d.accent;
+                    self.cfg.bg_style = d.bg_style;
+                    self.cfg.round = d.round;
+                    self.cfg.compact = d.compact;
+                    self.cfg.sidebar_right = d.sidebar_right;
+                    self.cfg.nav_order = d.nav_order;
+                    self.cfg.nav_hidden = d.nav_hidden;
+                    self.cfg.preview_pos = d.preview_pos;
+                    changed = true;
+                }
+            });
+            ui.add_space(8.0);
+            theme::card_frame(dark).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("File index (Smart Search & Library)").strong().size(17.0));
+                ui.label(RichText::new("Each drive is scanned once and saved to disk. Next launches load the saved index - no rescanning.").color(p.dim));
+                changed |= ui.checkbox(&mut self.cfg.index_on_start, "Prepare the index in the background when the app starts").changed();
+                if let Some(ix) = &self.hub.index {
+                    ui.label(format!("{} items indexed from {} drive(s)", ix.entries.len(), ix.roots.len()));
+                }
+                if ui.button("Rescan all drives now").clicked() {
+                    let (d, v) = (self.drives.clone(), self.cfg.vaults.clone());
+                    self.hub.start(&d, v, true, ctx);
+                }
             });
             ui.add_space(8.0);
             theme::card_frame(dark).show(ui, |ui| {

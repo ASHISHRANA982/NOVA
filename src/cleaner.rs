@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use crate::app::Act;
 use crate::config::Config;
 use crate::fsops::{self, DriveInfo};
-use crate::theme::{self, pal, ACCENT};
+use crate::theme::{self, pal, accent};
 use crate::util;
 use crate::widgets;
 
@@ -462,7 +462,7 @@ impl Cleaner {
         };
         ui.horizontal(|ui| {
             widgets::stat_card(ui, w, "🗂", "Total Scannable", &util::human_size(self.total()), "Estimated size", theme::BLUE);
-            widgets::stat_card(ui, w, "🕒", "Last Scan", &last, "", ACCENT);
+            widgets::stat_card(ui, w, "🕒", "Last Scan", &last, "", accent());
             widgets::stat_card(ui, w, "🗑", "Total Cleaned", &util::human_size(cfg.total_cleaned), "All-time freed", theme::ORANGE);
             widgets::stat_card(ui, w, "✔", "Current Status", status, "", theme::PURPLE);
         });
@@ -546,7 +546,7 @@ impl Cleaner {
             ui.add_space(4.0);
             ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 for c in &mut self.cats {
-                    let fill = if c.selected { ACCENT.linear_multiply(0.08) } else { p.bg.linear_multiply(0.5) };
+                    let fill = if c.selected { accent().linear_multiply(0.08) } else { p.bg.linear_multiply(0.5) };
                     Frame::none().fill(fill).rounding(egui::Rounding::same(10.0)).inner_margin(egui::Margin::symmetric(12.0, 8.0)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -554,7 +554,7 @@ impl Cleaner {
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(c.name).strong().size(14.5));
-                                    let (t, col) = if c.safe { ("Safe", ACCENT) } else { ("Caution", theme::RED) };
+                                    let (t, col) = if c.safe { ("Safe", accent()) } else { ("Caution", theme::RED) };
                                     ui.label(RichText::new(t).size(11.0).color(col));
                                 });
                                 ui.label(RichText::new(c.desc).size(12.0).color(p.dim));

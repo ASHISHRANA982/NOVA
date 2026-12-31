@@ -1,17 +1,19 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use egui::{
     pos2, vec2, Align, Align2, Button, FontId, Frame, Id, Key, Label, Layout, Margin, Order,
-    RichText, Rounding, ScrollArea, Sense, SidePanel, Stroke, TextEdit, TopBottomPanel, Ui,
+    RichText, Rounding, ScrollArea, Sense, Stroke, TextEdit, TopBottomPanel, Ui,
 };
 use egui_extras::{Column, TableBuilder};
 
 use crate::app::Act;
 use crate::config::Config;
 use crate::fsops::{self, DriveInfo, FileItem, Term};
-use crate::theme::{self, pal, ACCENT};
+use crate::theme::{self, pal, accent};
 use crate::util;
 use crate::widgets;
 use crate::zipops;
@@ -29,7 +31,17 @@ enum PreviewKind {
     Text(String),
     Folder(usize),
     External(&'static str),
+    Pdf,
     None,
+}
+
+struct PdfState {
+    page: u32,
+    pages: u32,
+    uri: Option<String>,
+    bytes: Option<Arc<[u8]>>,
+    err: Option<String>,
+    rx: Option<Receiver<Result<crate::pdf::PdfPage, String>>>,
 }
 
 struct Preview {
@@ -53,7 +65,7 @@ impl Preview {
                     Some(t) => PreviewKind::Text(t),
                     None => PreviewKind::None,
                 },
-                "pdf" => PreviewKind::External("PDF document"),
+                "pdf" => PreviewKind::Pdf,
                 "doc" | "xls" | "ppt" | "odt" | "rtf" => PreviewKind::External("Document"),
                 "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "m4v" | "3gp" => PreviewKind::External("Video"),
                 "mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac" | "wma" => PreviewKind::External("Audio"),
@@ -86,6 +98,7 @@ pub struct UiCtx<'a> {
     pub drives: &'a [DriveInfo],
     pub devices: &'a [String],
     pub apps: &'a [(String, PathBuf)],
+    pub vaults: &'a [PathBuf],
 }
 
 fn sort_items(v: &mut [FileItem], key: SortKey, asc: bool) {
@@ -129,6 +142,11 @@ pub struct Explorer {
     expanded: HashSet<PathBuf>,
     pub drag: Option<Vec<PathBuf>>,
     pub blocked: Vec<PathBuf>,
+    ctx: Option<egui::Context>,
+    mtp_rx: Option<Receiver<Result<Vec<FileItem>, String>>>,
+    loading: bool,
+    pdf: Option<PdfState>,
+    pdf_gen: u64,
 }
 
 impl Explorer {
@@ -155,6 +173,11 @@ impl Explorer {
             expanded: HashSet::new(),
             drag: None,
             blocked: Vec::new(),
+            ctx: None,
+            mtp_rx: None,
+            loading: false,
+            pdf: None,
+            pdf_gen: 0,
         };
         e.load();
         e
@@ -183,7 +206,7 @@ impl Explorer {
     }
 
     fn go(&mut self, p: PathBuf, push: bool) {
-        if !p.as_os_str().is_empty() && !p.is_dir() {
+        if !p.as_os_str().is_empty() && !crate::mtp::is_mtp(&p) && !p.is_dir() {
             self.error = Some(format!("Windows cannot find '{}'.", p.display()));
             return;
         }
@@ -217,6 +240,13 @@ impl Explorer {
 
     pub fn up(&mut self) {
         if self.is_home() {
+            return;
+        }
+        if crate::mtp::is_mtp(&self.cwd) {
+            match crate::mtp::parent(&self.cwd) {
+                Some(p) => self.navigate(p),
+                None => self.navigate(PathBuf::new()),
+            }
             return;
         }
         match self.cwd.parent().map(|p| p.to_path_buf()) {
@@ -281,6 +311,29 @@ impl Explorer {
             self.view.clear();
             return;
         }
+        self.mtp_rx = None;
+        self.loading = false;
+        if crate::mtp::is_mtp(&self.cwd) {
+            self.base.clear();
+            self.items.clear();
+            self.view.clear();
+            if crate::mtp::components(&self.cwd).is_empty() {
+                return;
+            }
+            let (tx, rx) = channel();
+            let dir = self.cwd.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let r = crate::mtp::list(&dir);
+                let _ = tx.send(r);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            });
+            self.mtp_rx = Some(rx);
+            self.loading = true;
+            return;
+        }
         match fsops::list_dir(&self.cwd, self.show_hidden) {
             Ok(v) => self.base = v,
             Err(e) => {
@@ -316,6 +369,9 @@ impl Explorer {
     }
 
     pub fn toggle_expand(&mut self, path: &Path) {
+        if crate::mtp::is_mtp(path) {
+            return;
+        }
         let sel = self.selected_paths();
         if !self.expanded.remove(path) {
             self.expanded.insert(path.to_path_buf());
@@ -429,11 +485,88 @@ impl Explorer {
             let idx = *self.selected.iter().next().unwrap();
             if let Some(it) = self.items.get(idx) {
                 if self.preview.as_ref().map(|p| p.path != it.path).unwrap_or(true) {
-                    self.preview = Some(Preview::build(it));
+                    let pv = Preview::build(it);
+                    let is_pdf = matches!(pv.kind, PreviewKind::Pdf);
+                    self.preview = Some(pv);
+                    self.pdf = None;
+                    if is_pdf {
+                        self.pdf_request(0);
+                    }
                 }
             }
         } else {
             self.preview = None;
+        }
+    }
+
+    fn pdf_request(&mut self, page: u32) {
+        let Some(pv) = &self.preview else { return };
+        let path = pv.path.clone();
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let r = crate::pdf::render(&path, page, 760);
+            let _ = tx.send(r);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+        let st = self.pdf.get_or_insert(PdfState { page, pages: 1, uri: None, bytes: None, err: None, rx: None });
+        st.page = page;
+        st.err = None;
+        st.rx = Some(rx);
+    }
+
+    fn poll_async(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.mtp_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(v)) => {
+                    self.base = v;
+                    sort_items(&mut self.base, self.sort_key, self.sort_asc);
+                    self.flatten();
+                    self.rebuild_view();
+                    self.loading = false;
+                }
+                Ok(Err(e)) => {
+                    self.error = Some(format!("Phone: {e}"));
+                    self.loading = false;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.mtp_rx = Some(rx);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                Err(TryRecvError::Disconnected) => self.loading = false,
+            }
+        }
+        let mut done: Option<Result<crate::pdf::PdfPage, String>> = None;
+        if let Some(st) = &mut self.pdf {
+            if let Some(rx) = st.rx.take() {
+                match rx.try_recv() {
+                    Ok(r) => done = Some(r),
+                    Err(TryRecvError::Empty) => {
+                        st.rx = Some(rx);
+                        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        if let Some(r) = done {
+            self.pdf_gen += 1;
+            let g = self.pdf_gen;
+            if let Some(st) = &mut self.pdf {
+                if let Some(old) = st.uri.take() {
+                    ctx.forget_image(&old);
+                }
+                match r {
+                    Ok(pp) => {
+                        st.pages = pp.pages;
+                        st.uri = Some(format!("bytes://pdf-{g}.png"));
+                        st.bytes = Some(Arc::from(pp.png));
+                    }
+                    Err(e) => st.err = Some(e),
+                }
+            }
         }
     }
 
@@ -442,6 +575,9 @@ impl Explorer {
     pub fn ui(&mut self, ui: &mut Ui, cfg: &mut Config, cx: &UiCtx) -> Vec<Act> {
         let mut acts: Vec<Act> = Vec::new();
         let p = pal(ui.visuals().dark_mode);
+        self.ctx = Some(ui.ctx().clone());
+        let cctx = ui.ctx().clone();
+        self.poll_async(&cctx);
 
         self.toolbar(ui, p, &mut acts);
         ui.add_space(2.0);
@@ -472,32 +608,60 @@ impl Explorer {
         }
 
         self.update_preview();
-        if cfg.show_preview {
-            SidePanel::right("preview_panel")
-                .resizable(true)
-                .default_width(300.0)
-                .min_width(220.0)
-                .frame(
-                    Frame::none()
-                        .fill(p.panel)
-                        .rounding(Rounding::same(12.0))
-                        .stroke(Stroke::new(1.0, p.border))
-                        .inner_margin(Margin::same(14.0)),
-                )
-                .show_inside(ui, |ui| self.preview_ui(ui, &mut acts));
+        let full = ui.available_rect_before_wrap();
+        let show_prev = cfg.show_preview;
+        let bottom = cfg.preview_pos == 1;
+        let gap = 10.0;
+        let pw = if show_prev && !bottom { 320.0_f32.min(full.width() * 0.45) } else { 0.0 };
+        let ph = if show_prev && bottom { 250.0_f32.min(full.height() * 0.45) } else { 0.0 };
+        let main_rect = egui::Rect::from_min_max(
+            full.min,
+            pos2(full.max.x - if pw > 0.0 { pw + gap } else { 0.0 }, full.max.y - if ph > 0.0 { ph + gap } else { 0.0 }),
+        );
+        if show_prev {
+            let prect = if bottom {
+                egui::Rect::from_min_max(pos2(full.min.x, full.max.y - ph), full.max)
+            } else {
+                egui::Rect::from_min_max(pos2(full.max.x - pw, full.min.y), full.max)
+            };
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(prect), |ui| {
+                ui.set_clip_rect(prect.intersect(ui.clip_rect()));
+                Frame::none()
+                    .fill(p.panel)
+                    .rounding(Rounding::same(theme::round()))
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .inner_margin(Margin::same(14.0))
+                    .show(ui, |ui| {
+                        let inner = prect.size() - vec2(30.0, 30.0);
+                        ui.set_min_size(inner);
+                        ui.set_max_size(inner);
+                        self.preview_ui(ui, &mut acts);
+                    });
+            });
         }
-        if let Some(e) = &self.error {
-            ui.colored_label(theme::RED, e);
-        }
-        if cfg.grid_view {
-            self.grid_ui(ui, cfg, cx, &mut acts);
-        } else {
-            self.table_ui(ui, cfg, cx, &mut acts);
-        }
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(main_rect), |ui| {
+            ui.set_clip_rect(main_rect.intersect(ui.clip_rect()));
+            if self.loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading files from the phone…");
+                });
+            }
+            if let Some(e) = &self.error {
+                ui.colored_label(theme::RED, e);
+            }
+            if cfg.grid_view {
+                self.grid_ui(ui, cfg, cx, &mut acts);
+            } else {
+                self.table_ui(ui, cfg, cx, &mut acts);
+            }
+        });
         acts
     }
 
     fn toolbar(&mut self, ui: &mut Ui, p: theme::Pal, acts: &mut Vec<Act>) {
+        let released = ui.input(|i| i.pointer.any_released());
+        let ptr = ui.input(|i| i.pointer.hover_pos());
         let mut commit = false;
         let mut nav: Option<PathBuf> = None;
         ui.horizontal(|ui| {
@@ -520,7 +684,7 @@ impl Explorer {
                 Frame::none()
                     .fill(p.card)
                     .rounding(Rounding::same(10.0))
-                    .stroke(Stroke::new(1.0, p.border))
+                    .stroke(Stroke::new(1.0_f32, p.border))
                     .inner_margin(Margin::symmetric(10.0, 5.0))
                     .show(ui, |ui| {
                         ui.set_width(bar_w - 22.0);
@@ -546,7 +710,15 @@ impl Explorer {
                             if ui.add(Button::new("🖥").frame(false)).on_hover_text("This PC").clicked() {
                                 nav = Some(PathBuf::new());
                             }
-                            if !cwd.as_os_str().is_empty() {
+                            if crate::mtp::is_mtp(&cwd) {
+                                let comps = crate::mtp::components(&cwd);
+                                for i in 0..comps.len() {
+                                    ui.label(RichText::new("›").color(p.dim));
+                                    if ui.add(Button::new(&comps[i]).frame(false)).clicked() {
+                                        nav = Some(crate::mtp::build(&comps[..=i]));
+                                    }
+                                }
+                            } else if !cwd.as_os_str().is_empty() {
                                 let mut parts: Vec<&Path> = cwd.ancestors().collect();
                                 parts.reverse();
                                 for part in parts {
@@ -558,8 +730,14 @@ impl Explorer {
                                         .file_name()
                                         .map(|n| n.to_string_lossy().into_owned())
                                         .unwrap_or_else(|| part.display().to_string());
-                                    if ui.add(Button::new(label).frame(false)).clicked() {
+                                    let br = ui.add(Button::new(label).frame(false));
+                                    if br.clicked() {
                                         nav = Some(part.to_path_buf());
+                                    }
+                                    if let (Some(d), Some(pp)) = (&self.drag, ptr) {
+                                        if released && br.rect.contains(pp) {
+                                            acts.push(Act::Transfer { paths: d.clone(), dest: part.to_path_buf(), copy: false });
+                                        }
                                     }
                                 }
                             }
@@ -638,7 +816,7 @@ impl Explorer {
             }
             ui.separator();
             ui.add_enabled_ui(in_folder, |ui| {
-                ui.menu_button("⇅ Sort", |ui| {
+                ui.menu_button("Sort", |ui| {
                     for (label, key) in [("Name", SortKey::Name), ("Date modified", SortKey::Modified), ("Type", SortKey::Type), ("Size", SortKey::Size)] {
                         let mark = if self.sort_key == key { "✔ " } else { "    " };
                         if ui.button(format!("{mark}{label}")).clicked() {
@@ -665,7 +843,7 @@ impl Explorer {
                         ui.close_menu();
                     }
                 });
-                ui.menu_button("☰ Select", |ui| {
+                ui.menu_button("Select", |ui| {
                     if ui.button("Select all (Ctrl+A)").clicked() {
                         self.select_all();
                         ui.close_menu();
@@ -680,7 +858,7 @@ impl Explorer {
                     }
                 });
             });
-            if ui.selectable_label(cfg.grid_view, if cfg.grid_view { "▦ Large icons" } else { "☰ Details" }).on_hover_text("Switch view").clicked() {
+            if ui.selectable_label(cfg.grid_view, if cfg.grid_view { "Icons view" } else { "Details view" }).on_hover_text("Switch view").clicked() {
                 cfg.grid_view = !cfg.grid_view;
                 acts.push(Act::SaveConfig);
             }
@@ -702,12 +880,12 @@ impl Explorer {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     for d in cx.devices {
-                        if widgets::folder_card(ui, "📱", d, 300.0).on_hover_text("Click to open it in Windows File Explorer").clicked() {
-                            acts.push(Act::OpenDevices);
+                        if widgets::folder_card(ui, "📱", d, 300.0).on_hover_text("Click to browse this phone here").clicked() {
+                            acts.push(Act::OpenDevice(d.clone()));
                         }
                     }
                 });
-                ui.label(RichText::new("Tip: on the phone choose 'File transfer' for the USB mode. Phones appear under This PC in Windows Explorer.").size(12.0).color(pal(ui.visuals().dark_mode).dim));
+                ui.label(RichText::new("Tip: unlock the phone and choose 'File transfer' as the USB mode, then click the phone.").size(12.0).color(pal(ui.visuals().dark_mode).dim));
                 ui.add_space(12.0);
             }
             widgets::small_title(ui, "Devices and drives");
@@ -747,6 +925,7 @@ impl Explorer {
 
     fn preview_ui(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let p = pal(ui.visuals().dark_mode);
+        let mut pdf_nav: Option<u32> = None;
         match &self.preview {
             None => {
                 ui.add_space(30.0);
@@ -777,6 +956,36 @@ impl Explorer {
                         PreviewKind::Folder(n) => {
                             ui.label(format!("📁  {} items inside", n));
                         }
+                        PreviewKind::Pdf => {
+                            if let Some(st) = &self.pdf {
+                                ui.horizontal(|ui| {
+                                    if ui.add_enabled(st.page > 0, Button::new("<")).clicked() {
+                                        pdf_nav = Some(st.page.saturating_sub(1));
+                                    }
+                                    ui.label(format!("Page {} / {}", st.page + 1, st.pages.max(1)));
+                                    if ui.add_enabled(st.page + 1 < st.pages, Button::new(">")).clicked() {
+                                        pdf_nav = Some(st.page + 1);
+                                    }
+                                    if ui.button("Open").clicked() {
+                                        acts.push(Act::Open(pv.path.clone()));
+                                    }
+                                });
+                                match (&st.uri, &st.bytes, &st.err) {
+                                    (_, _, Some(e)) => {
+                                        ui.label(RichText::new(format!("Cannot preview: {e}")).color(p.dim));
+                                    }
+                                    (Some(u), Some(b), _) => {
+                                        ui.add(egui::Image::from_bytes(u.clone(), egui::load::Bytes::Shared(b.clone())).max_width(ui.available_width()).rounding(Rounding::same(6.0)));
+                                    }
+                                    _ => {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label("Rendering PDF…");
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         PreviewKind::External(kind) => {
                             ui.add_space(6.0);
                             ui.label(RichText::new(format!("{kind} - opens in your default app")).color(p.dim));
@@ -802,6 +1011,9 @@ impl Explorer {
                     ui.label(format!("Modified:  {}", util::fmt_time(pv.modified)));
                 });
             }
+        }
+        if let Some(pg) = pdf_nav {
+            self.pdf_request(pg);
         }
     }
 
@@ -861,11 +1073,16 @@ impl Explorer {
             .header(30.0, |mut header| {
                 for (label, key) in [("Name", SortKey::Name), ("Date modified", SortKey::Modified), ("Type", SortKey::Type), ("Size", SortKey::Size)] {
                     header.col(|ui| {
-                        let arrow = if sort_key == key { if sort_asc { " ▲" } else { " ▼" } } else { "" };
-                        let r = ui.add(Label::new(RichText::new(format!("{label}{arrow}")).strong().color(p.dim)).sense(Sense::click()));
-                        if r.clicked() {
-                            sort_click = Some(key);
-                        }
+                        ui.horizontal(|ui| {
+                            let r = ui.add(Label::new(RichText::new(label).strong().color(p.dim)).sense(Sense::click()));
+                            if sort_key == key {
+                                let (rr, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                                widgets::tri(ui.painter(), rr, sort_asc, p.dim);
+                            }
+                            if r.clicked() {
+                                sort_click = Some(key);
+                            }
+                        });
                     });
                 }
             })
@@ -877,18 +1094,20 @@ impl Explorer {
                     row.set_selected(selected.contains(&idx));
                     row.col(|ui| {
                         ui.add_space(it.depth as f32 * 18.0);
-                        if it.is_dir {
+                        if it.is_dir && !crate::mtp::is_mtp(&it.path) {
                             let open = expanded.contains(&it.path);
-                            let ar = ui.add(Label::new(RichText::new(if open { "▾" } else { "▸" }).size(15.0).color(p.dim)).sense(Sense::click()));
-                            if ar.on_hover_text("Show / hide contents").clicked() {
+                            let (r, rsp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                            widgets::chevron(ui.painter(), r, open, if rsp.hovered() { p.text } else { p.dim });
+                            if rsp.on_hover_text("Show / hide contents").clicked() {
                                 toggle = Some(it.path.clone());
                             }
                         } else {
-                            ui.add_space(14.0);
+                            ui.add_space(18.0);
                         }
                         let icon_col = if it.is_dir { theme::ORANGE } else { p.dim };
                         ui.label(RichText::new(util::file_icon(it.is_dir, &it.ext)).size(icon_px).color(icon_col));
-                        let mut t = RichText::new(&it.name).size(14.5);
+                        let shown = if cx.vaults.contains(&it.path) { format!("🔒 {}", it.name) } else { it.name.clone() };
+                        let mut t = RichText::new(shown).size(14.5);
                         if it.hidden {
                             t = t.color(p.dim);
                         }
@@ -925,7 +1144,7 @@ impl Explorer {
                                     acts.push(Act::Transfer { paths: drag_paths.clone(), dest: it.path.clone(), copy: ctrl_held });
                                 } else {
                                     ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::new("dnd_hl")))
-                                        .rect_stroke(resp.rect, Rounding::same(6.0), Stroke::new(2.0, ACCENT));
+                                        .rect_stroke(resp.rect, Rounding::same(6.0), Stroke::new(2.0_f32, accent()));
                                 }
                             }
                         }
@@ -1010,7 +1229,7 @@ impl Explorer {
                         let it = &items[idx];
                         let (rect, resp) = ui.allocate_exact_size(vec2(cell_w, cell_h), Sense::click_and_drag());
                         let sel = selected.contains(&idx);
-                        let fill = if sel { ACCENT.linear_multiply(0.22) } else if resp.hovered() { p.card_hi } else { p.card };
+                        let fill = if sel { accent().linear_multiply(0.22) } else if resp.hovered() { p.card_hi } else { p.card };
                         ui.painter().rect_filled(rect, Rounding::same(12.0), fill);
                         let icon_rect = egui::Rect::from_center_size(pos2(rect.center().x, rect.top() + icon_sz * 0.65), vec2(icon_sz, icon_sz));
                         let is_img = matches!(it.ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") && it.size < 4_000_000;
@@ -1051,7 +1270,7 @@ impl Explorer {
                                     if released {
                                         acts.push(Act::Transfer { paths: drag_paths.clone(), dest: it.path.clone(), copy: mods.command });
                                     } else {
-                                        ui.painter().rect_stroke(rect, Rounding::same(12.0), Stroke::new(2.0, ACCENT));
+                                        ui.painter().rect_stroke(rect, Rounding::same(12.0), Stroke::new(2.0_f32, accent()));
                                     }
                                 }
                             }
